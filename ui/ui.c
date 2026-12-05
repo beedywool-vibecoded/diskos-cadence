@@ -928,6 +928,7 @@ void ui_headers_fit(lv_obj_t *root){
                 indic_text_get_size(&wrapped,text,font,ls,line_gap,room-2*pad,LV_TEXT_FLAG_NONE);
                 if(wrapped.y <= 2*lh+line_gap || top == 84) break;
             }
+            else if(!strchr(text, ' ') && single.x <= room - 2 * pad) break;   /* one word that fits lower: never cut it */
             else if(header_split(text, fitted, sizeof fitted, font, ls, room - 2 * pad, top == 84)){
                 fitted_text = fitted;
                 break;
@@ -2181,7 +2182,9 @@ static int book_chapter_window(const track_state_t *st, long *lo, long *hi)
 static lv_obj_t *g_sleep_dlg, *g_sleep_eoc;
 void ui_np_close_overlays(void){ if(g_sleep_dlg){ lv_obj_del(g_sleep_dlg); g_sleep_dlg = NULL; g_sleep_eoc = NULL; } }
 int ui_np_cover_hit(int x, int y){   /* main.c: a press on the (visible) cover is a cover tap, not a seek */
-    if(ui_receiver_active() || !cover || lv_obj_has_flag(cover, LV_OBJ_FLAG_HIDDEN)) return 0;
+    if(ui_receiver_active()) return 0;
+    if(theme_kit()->np_cover_hit && theme_kit()->np_cover_hit(x, y)) return 1;
+    if(!cover || lv_obj_has_flag(cover, LV_OBJ_FLAG_HIDDEN)) return 0;
     lv_area_t a; lv_obj_get_coords(cover, &a);
     return x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2;
 }

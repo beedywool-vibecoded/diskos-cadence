@@ -73,7 +73,15 @@ typedef struct theme_def {
     unsigned plain;                           /* THEME_PLAIN_*: screens without the texture */
     int fixed_accent;                         /* 1 = the theme's accent always (no album-art / user accent) */
     const struct theme_kit *kit;              /* NULL = Default's components */
+    /* optional: a palette computed at startup (a seed's tonal scheme) over the preset's. Called with the variant and
+     * THEME_SEED_OWN (the theme's own choice) or an album colour; it fills every themed role of pal (fixed roles are
+     * already there) and returns 1 when the palette follows the album art (theme_palette_follow) instead */
+    int (*palette)(int variant, uint32_t seed, uint32_t pal[THEME_CLR_COUNT]);
 } theme_def_t;
+#define THEME_SEED_OWN 0xFFFFFFFFu
+/* a theme with its own palette that follows the album art: recompute it from this colour (new widgets, LVGL's
+ * widget styles); the theme repaints what it shows. No-op for any other theme. */
+void        theme_palette_follow(uint32_t seed_rgb);
 const theme_def_t *theme_def(void);
 int         theme_screen_plain(unsigned which);   /* 1 = this screen is plain canvas in the active theme */
 const lv_font_t *theme_font_substitute(const lv_font_t *f);   /* Default face -> the theme's (NULL = keep) */           /* the active theme's definition, NULL for Default / custom */

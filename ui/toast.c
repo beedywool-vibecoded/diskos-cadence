@@ -6,6 +6,7 @@
 #include "i18n.h"
 #include "screens.h"
 #include "theme.h"
+#include "theme_kit.h"
 
 static lv_obj_t   *g_toast;
 static lv_timer_t *g_toast_timer;
@@ -55,5 +56,6 @@ void ui_toast(const char *msg)
     lv_obj_set_style_text_font(l, TF(USER_16), 0);   /* some toasts embed a filename/name: chain (issue #3) */
     lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
 
+    if(theme_kit()->toast) theme_kit()->toast(g_toast, l);
     g_toast_timer = lv_timer_create(toast_hide_cb, 2200, NULL);
 }

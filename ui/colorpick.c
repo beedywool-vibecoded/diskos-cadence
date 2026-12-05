@@ -71,6 +71,7 @@ static void dynamic_cb(lv_event_t *e){
 
 /* seed the sliders + preview from the saved colour (called on open) */
 void colorpick_open(void){
+    if(theme_kit()->accent_picker){ theme_kit()->accent_picker(); return; }
     g_pending_changed = 0;
     int mode = cfg_get_int("accent_mode", 0);
     int rgb  = cfg_get_int("accent_color", 0xF23260);

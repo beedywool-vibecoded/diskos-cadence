@@ -415,6 +415,7 @@ static void nphub_populate(void){
         menu_row(g_hub_list, "Go to Artist",    ctx_artist_cb, NULL);
         menu_row(g_hub_list, "Add to Playlist", ctx_addpl_cb,  NULL);
     }
+    if(theme_kit()->np_menu) theme_kit()->np_menu(g_hub_list);
 }
 /* 18 (carry-over L1): the Beam row's value follows the session while Options is open (a lost connection, the sleep timer, the Disc starting to play).
  * A timer exists only while the page is shown on a lit screen (nphub_poll_sync: started on show and wake, deleted on leave and while dark); it

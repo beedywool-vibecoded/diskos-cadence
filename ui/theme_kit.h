@@ -173,6 +173,12 @@ typedef struct theme_kit {
                                                * face (bauhaus: as on its Home, and "5:53 PM" was too wide for the saver) */
     void (*accent)(lv_color_t accent);        /* the live accent changed (album art / user pick): a theme deriving
                                                * its own tones from it repaints (ui.c apply_accent, last) */
+    void (*toggle)(lv_obj_t *sw);             /* restyle a shared Settings switch (theme_settings_switch, last) */
+    void (*toast)(lv_obj_t *box, lv_obj_t *label);   /* restyle a toast after toast.c built it */
+    void (*np_menu)(lv_obj_t *list);          /* add the theme's own rows to Now Playing's Options list */
+    int  (*np_cover_hit)(int x, int y);       /* 1 = a press here is on the theme's cover view (no seek: ui_np_cover_hit) */
+    void (*accent_picker)(void);              /* Accent Colour opens the theme's own colour choice instead */
+    int  (*keep_sharp_cover)(void);           /* 1 = the theme shows the sharp 360 px cover now (saver.c keeps it) */
 } theme_kit_t;
 
 const theme_kit_t *theme_kit(void);          /* the active theme's kit, entries already resolved (never NULL) */

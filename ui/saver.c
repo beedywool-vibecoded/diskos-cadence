@@ -367,7 +367,8 @@ void sharp_cover_set_identity(const char *path, const art_picture_id *picture, i
  * Unknown sources hide retained pixels; a verified different identity detaches before freeing. */
 static int sharp_retained(void)
 {
-    return !strcmp(theme_kit()->id, "bauhaus") || cfg_get_int("saver_style", 0) == 4 || ui_np_fsart_active();
+    return !strcmp(theme_kit()->id, "bauhaus") || cfg_get_int("saver_style", 0) == 4 || ui_np_fsart_active()
+        || (theme_kit()->keep_sharp_cover && theme_kit()->keep_sharp_cover());
 }
 
 /* Install without requiring a vinyl widget. The descriptor belongs to the provider. */

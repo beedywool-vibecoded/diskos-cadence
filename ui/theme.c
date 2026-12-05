@@ -296,6 +296,8 @@ static int load_custom(void){
 }
 
 static const uint32_t *g_pal = DEFAULT_DARK;
+static uint32_t g_dyn[THEME_CLR_COUNT];   /* a theme's computed palette (theme_def_t.palette) */
+static int g_dyn_follow;                  /* ...which follows the album art */
 
 static int g_variant;   /* 0 dark, 1 light */
 static int g_outdoor;   /* Outdoor mode was on at startup */
@@ -323,6 +325,11 @@ void theme_init(void){
         if(g_preset < 0 || g_preset >= THEME_PRESET_COUNT){ g_preset = 0; cfg_set_int("theme_preset", 0); }   /* Settings shows it */
         g_pal = g_variant ? PRESETS[g_preset].light : PRESETS[g_preset].dark;
         g_def = theme_def_find(PRESETS[g_preset].name);   /* NULL for Default */
+        if(g_def && g_def->palette){
+            memcpy(g_dyn, g_pal, sizeof g_dyn);
+            g_dyn_follow = g_def->palette(g_variant, THEME_SEED_OWN, g_dyn);
+            g_pal = g_dyn;
+        }
     }
     /* fixed identities (brand, QR, splash, debug) are the same in every palette; a palette that changes one is
      * refused as a whole rather than half-applied */
@@ -380,6 +387,7 @@ void theme_settings_switch(lv_obj_t *sw){
     lv_obj_set_style_bg_color(sw, TC(CONTROL_KNOB), LV_PART_KNOB);
     lv_obj_set_style_opa(sw, LV_OPA_40, LV_STATE_DISABLED);
     kit_isolate(sw);
+    if(theme_kit()->toggle) theme_kit()->toggle(sw);
 }
 
 void theme_list_row(lv_obj_t *row){
@@ -642,8 +650,14 @@ lv_color_t theme_on_color(lv_color_t bg){
  * with white ON_ACCENT), so the loop ends. */
 lv_color_t theme_accent_from_rgb(uint32_t rgb){
     rgb &= 0xFFFFFFu;
-    if((g_custom_on && g_custom_fixed_accent) || (g_def && g_def->fixed_accent))
+    if((g_custom_on && g_custom_fixed_accent) || (g_def && g_def->fixed_accent) || (g_def && g_def->palette && !g_dyn_follow))
         return lv_color_hex(g_pal[THEME_CLR_ACCENT_PRIMARY]);                  /* the theme's one accent */
+    if(g_def && g_def->palette){                                              /* the album colour's own scheme */
+        static uint32_t tmp[THEME_CLR_COUNT];
+        memcpy(tmp, g_pal, sizeof tmp);
+        g_def->palette(g_variant, rgb, tmp);
+        return lv_color_hex(tmp[THEME_CLR_ACCENT_PRIMARY]);
+    }
     if(!g_variant && g_preset == 0) return lv_color_hex(rgb);
     uint32_t bg1 = g_pal[THEME_CLR_CANVAS], bg2 = g_pal[THEME_CLR_SURFACE], on = g_pal[THEME_CLR_ON_ACCENT];
     int lighten = !g_variant;
@@ -714,27 +728,33 @@ static void overlay_apply(lv_theme_t *th, lv_obj_t *obj){
      * whatever role colour is underneath, in every palette. Focus-key/edited outlines need a keypad or encoder,
      * which this UI never attaches. */
 }
+static int g_overlay_ready;
+static void overlay_colours(void){
+    lv_style_set_bg_color(&st_sw_main, TC(SWITCH_OFF));
+    lv_style_set_bg_color(&st_sw_on, TC(SWITCH_ON));
+    lv_style_set_bg_color(&st_sw_knob, TC(SWITCH_KNOB));
+    lv_style_set_border_color(&st_ta_cursor, TC(INPUT_CURSOR));
+    lv_style_set_text_color(&st_ta_placeholder, TC(INPUT_PLACEHOLDER));
+    lv_style_set_bg_color(&st_btn, TC(ACTION_SURFACE));
+    lv_style_set_text_color(&st_btn, TC(ON_ACTION));
+    lv_style_set_shadow_color(&st_btn, TC(ACTION_SHADOW));
+    lv_style_set_bg_color(&st_btn_checked, TC(WIDGET_PRIMARY));
+    lv_style_set_text_color(&st_btn_checked, TC(WIDGET_PRIMARY));
+    lv_style_set_bg_color(&st_primary_bg, TC(WIDGET_PRIMARY));
+    lv_style_set_arc_color(&st_arc_track, TC(WIDGET_TRACK));
+    lv_style_set_arc_color(&st_arc_indic, TC(WIDGET_PRIMARY));
+}
 static void theme_install_lvgl(void){
     lv_display_t *d = lv_display_get_default();
     lv_theme_t *base = d ? lv_display_get_theme(d) : NULL;
     static int installed;
     if(!base || installed) return;     /* one-shot: a theme change re-launches the UI, so styles never go stale */
     installed = 1;
-    lv_style_init(&st_sw_main);        lv_style_set_bg_color(&st_sw_main, TC(SWITCH_OFF));
-    lv_style_init(&st_sw_on);          lv_style_set_bg_color(&st_sw_on, TC(SWITCH_ON));
-    lv_style_init(&st_sw_knob);        lv_style_set_bg_color(&st_sw_knob, TC(SWITCH_KNOB));
-    lv_style_init(&st_ta_cursor);      lv_style_set_border_color(&st_ta_cursor, TC(INPUT_CURSOR));
-    lv_style_init(&st_ta_placeholder); lv_style_set_text_color(&st_ta_placeholder, TC(INPUT_PLACEHOLDER));
-    lv_style_init(&st_btn);
-    lv_style_set_bg_color(&st_btn, TC(ACTION_SURFACE));
-    lv_style_set_text_color(&st_btn, TC(ON_ACTION));
-    lv_style_set_shadow_color(&st_btn, TC(ACTION_SHADOW));
-    lv_style_init(&st_btn_checked);
-    lv_style_set_bg_color(&st_btn_checked, TC(WIDGET_PRIMARY));
-    lv_style_set_text_color(&st_btn_checked, TC(WIDGET_PRIMARY));
-    lv_style_init(&st_primary_bg);     lv_style_set_bg_color(&st_primary_bg, TC(WIDGET_PRIMARY));
-    lv_style_init(&st_arc_track);      lv_style_set_arc_color(&st_arc_track, TC(WIDGET_TRACK));
-    lv_style_init(&st_arc_indic);      lv_style_set_arc_color(&st_arc_indic, TC(WIDGET_PRIMARY));
+    lv_style_init(&st_sw_main); lv_style_init(&st_sw_on); lv_style_init(&st_sw_knob); lv_style_init(&st_ta_cursor);
+    lv_style_init(&st_ta_placeholder); lv_style_init(&st_btn); lv_style_init(&st_btn_checked);
+    lv_style_init(&st_primary_bg); lv_style_init(&st_arc_track); lv_style_init(&st_arc_indic);
+    overlay_colours();
+    g_overlay_ready = 1;
     lv_style_init(&st_screen_font);
     lv_style_set_text_font(&st_screen_font, ui_font_cjk(16));
     g_lv_overlay = *base;
@@ -745,6 +765,13 @@ static void theme_install_lvgl(void){
     lv_obj_set_style_text_font(lv_layer_top(), ui_font_cjk(16), 0);
     lv_obj_set_style_text_font(lv_layer_sys(), ui_font_cjk(16), 0);
     lv_obj_set_style_text_font(lv_screen_active(), ui_font_cjk(16), 0);
+}
+
+/* a following palette: recompute it, then LVGL's widget styles (theme_install_lvgl) take the new roles */
+void theme_palette_follow(uint32_t seed_rgb){
+    if(!g_def || !g_def->palette || !g_dyn_follow || g_pal != g_dyn) return;
+    g_def->palette(g_variant, seed_rgb & 0xFFFFFFu, g_dyn);
+    if(g_overlay_ready){ overlay_colours(); lv_obj_report_style_change(NULL); }
 }
 
 /* the active preset's component kit (theme_kit.h); presets without their own kit use Default's builders */
