@@ -119,8 +119,19 @@ FILE *__wrap_freopen(const char *p, const char *m, FILE *f){ MAP(q, p); return _
     ret __wrap_##fn(const char *p, T1 a){ MAP(q, p); return __real_##fn(q, a); }
 #define WRAP0(ret, fn)              ret __real_##fn(const char *); \
     ret __wrap_##fn(const char *p){ MAP(q, p); return __real_##fn(q); }
-WRAP1(int, stat, struct stat *)
-WRAP1(int, lstat, struct stat *)
+/* the card is a mount on a Disc: /tmp/sdcard reports a device of its own (the scanner checks it is a mountpoint) */
+static void pv_card_dev(const char *p, dev_t *dev){
+    if(!strcmp(p, "/tmp/sdcard") || !strcmp(p, "/tmp/sdcard/")) *dev ^= 0x5D;
+}
+int __real_stat(const char *, struct stat *);
+int __wrap_stat(const char *p, struct stat *s){ MAP(q, p); int r = __real_stat(q, s); if(!r) pv_card_dev(p, &s->st_dev); return r; }
+int __real_lstat(const char *, struct stat *);
+int __wrap_lstat(const char *p, struct stat *s){ MAP(q, p); int r = __real_lstat(q, s); if(!r) pv_card_dev(p, &s->st_dev); return r; }
+/* SQLite is built with 64-bit file offsets: its stat calls link to the *64 names */
+int __real_stat64(const char *, struct stat64 *);
+int __wrap_stat64(const char *p, struct stat64 *s){ MAP(q, p); int r = __real_stat64(q, s); if(!r) pv_card_dev(p, &s->st_dev); return r; }
+int __real_lstat64(const char *, struct stat64 *);
+int __wrap_lstat64(const char *p, struct stat64 *s){ MAP(q, p); int r = __real_lstat64(q, s); if(!r) pv_card_dev(p, &s->st_dev); return r; }
 WRAP1(int, access, int)
 WRAP1(int, mkdir, mode_t)
 WRAP1(int, chmod, mode_t)

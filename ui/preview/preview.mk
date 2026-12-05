@@ -55,7 +55,7 @@ DEPS_RUNNER := $(APP)/tools/build-native-deps.py
 DEPS_ARGS := --app "$(APP)" --third-party "$(TLS_DIR)" --output "$(DEP)"
 
 # Calls the shim takes over (see host_shim.c for what each one does).
-WRAPS := open open64 openat fopen fopen64 freopen stat lstat access faccessat opendir mkdir rmdir unlink unlinkat \
+WRAPS := open open64 openat fopen fopen64 freopen stat lstat stat64 lstat64 access faccessat opendir mkdir rmdir unlink unlinkat \
   rename renameat chmod chown lchown truncate statvfs statfs readlink realpath symlink link creat utime utimes \
   utimensat fstatat mkdirat inotify_add_watch glob mkstemp mkstemps mkostemp mkdtemp mkfifo chdir scandir \
   execv execve execvp execvpe execl execlp system popen pclose posix_spawn posix_spawnp \

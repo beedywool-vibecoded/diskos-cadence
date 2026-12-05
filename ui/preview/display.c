@@ -13,6 +13,8 @@
  * P power (screen off/on). Extras: Backspace = Back, Home = Home, F12 = PNG of the screen in the current folder. */
 #include "fb_pan.h"
 #include "screens.h"
+#include "scanner.h"
+#include <unistd.h>
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,6 +163,13 @@ static void events_cb(lv_timer_t *t){
         }
     }
 }
+/* The sandbox has no player database (on a Disc the stock player made one): index the sample songs once with the
+ * UI's own scanner, as a Settings rescan would, so the library, covers and album-art accents are real. */
+static void scan_cb(lv_timer_t *t){
+    static int tries;
+    if(access("/usr/data/fiio/db/song.db", F_OK) == 0 || ++tries > 60){ lv_timer_delete(t); return; }
+    if(!scanner_active() && scanner_start() == 0){ fprintf(stderr, "[preview] indexing the sample songs\n"); lv_timer_delete(t); }
+}
 static void shot_cb(lv_timer_t *t){
     (void)t;
     lv_refr_now(NULL);
@@ -187,6 +196,7 @@ lv_display_t *fbpan_create(const char *dev){
         g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, W, H);
         lv_timer_create(events_cb, 10, NULL);
     }
+    lv_timer_create(scan_cb, 250, NULL);
     parse_input(getenv("DISKOS_PREVIEW_INPUT"));
     if(getenv("DISKOS_PREVIEW_SHOT")){
         int ms = getenv("DISKOS_PREVIEW_SHOT_MS") ? atoi(getenv("DISKOS_PREVIEW_SHOT_MS")) : 3500;
