@@ -15,6 +15,10 @@ make -C ui preview-shots SHOTS=/tmp/shots PREFIX=default SCREENS="home nowplayin
 DISKOS_PREVIEW_CONF="theme_preset=1" make -C ui preview-shots ...   # any diskos.conf key, e.g. the theme
 ```
 
+The theme is the `theme_preset` key: 0 is the default (halo), 8 is Expressive (Material 3 Expressive,
+`theme_kit_m3e.c`); add `theme_variant=1` for the light palette. Keys given this way stay in the sandbox's
+`diskos.conf` until changed. `docs/assets/m3e/` has screenshots of both themes made this way.
+
 | Input | Disc |
 |---|---|
 | Mouse (left button) | Touch |
