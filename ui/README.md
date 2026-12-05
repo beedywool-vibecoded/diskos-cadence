@@ -155,6 +155,10 @@ The installer keeps the stock `mq_player` audio engine; only the UI is replaced.
   - **Nunito** (Bold / ExtraBold) - stone theme text and clock (`font_stone_*.c`) - [`licenses/OFL-1.1-Nunito.txt`](licenses/OFL-1.1-Nunito.txt)
   - **Courier Prime** (Regular / Bold) - zine theme text and clock (`font_zine_*.c`) - [`licenses/OFL-1.1-CourierPrime.txt`](licenses/OFL-1.1-CourierPrime.txt)
   - **Rubik Glitch** (Regular) - zine theme titles (`font_zine_*.c`) - [`licenses/OFL-1.1-RubikGlitch.txt`](licenses/OFL-1.1-RubikGlitch.txt)
+  - **Google Sans Flex** (instanced at full roundness: Medium / SemiBold text, a wide clock) - expressive theme text,
+    titles and clock (`font_m3e_*.c`), converted as `diskos_m3e` - [`licenses/OFL-1.1-GoogleSansFlex.txt`](licenses/OFL-1.1-GoogleSansFlex.txt).
+    The licence has no Reserved Font Name, but "Google Sans Flex" is a Google trademark
+    ([`licenses/OFL-1.1-GoogleSansFlex.TRADEMARKS.md`](licenses/OFL-1.1-GoogleSansFlex.TRADEMARKS.md)): the converted faces do not carry the name.
 - **Embedded whole font files** (`indic_fonts.inc`, made by `tools/embed_indic.py` from `../tools/hbcanary/fonts/`, unmodified), OFL-1.1:
   - **Noto Sans Gurmukhi UI** (SemiBold) - [`licenses/OFL-Gurmukhi.txt`](licenses/OFL-Gurmukhi.txt)
   - **Noto Sans Devanagari** (SemiBold) - [`licenses/OFL-Devanagari.txt`](licenses/OFL-Devanagari.txt)

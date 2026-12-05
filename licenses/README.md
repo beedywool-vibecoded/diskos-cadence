@@ -74,6 +74,7 @@ bundles. See `../NOTICE.md` for the component->license mapping and the static-li
 | Nunito (converted as `diskos_stone`, stone theme text and clock, in `mq_ui`) | OFL-1.1 | [`OFL-1.1-Nunito.txt`](OFL-1.1-Nunito.txt) |
 | Courier Prime (converted as `diskos_zine`, zine theme text and clock, in `mq_ui`) | OFL-1.1 | [`OFL-1.1-CourierPrime.txt`](OFL-1.1-CourierPrime.txt) |
 | Rubik Glitch (converted as `diskos_zine_glitch`, zine theme titles, in `mq_ui`) | OFL-1.1 | [`OFL-1.1-RubikGlitch.txt`](OFL-1.1-RubikGlitch.txt) |
+| Google Sans Flex (converted as `diskos_m3e`, expressive theme text, titles and clock, in `mq_ui`) | OFL-1.1 (no Reserved Font Name; "Google Sans Flex" is a Google trademark) | [`OFL-1.1-GoogleSansFlex.txt`](OFL-1.1-GoogleSansFlex.txt), [`OFL-1.1-GoogleSansFlex.TRADEMARKS.md`](OFL-1.1-GoogleSansFlex.TRADEMARKS.md) |
 | MD5, Peslyak/"Solar Designer" (in `mq_ui`) | Public domain | in `../ui/md5.c`; no license text required |
 | dropbearmulti (Dropbear SSH 2022.83, Debug Mode) | MIT-style | [`LICENSE-dropbear.txt`](LICENSE-dropbear.txt) (verbatim upstream) |
 | disc_spl_lpddr3.bin (X2000 stage-1 SPL) | GPL-2.0 | [`GPL-2.0.txt`](GPL-2.0.txt); corresponding source in `../spl-src/` (see `../SPL_SOURCE.md`) |

@@ -264,7 +264,7 @@ in `site/fonts/`; see [the font index](licenses/README.md#website-fonts).
   the same licence as the installer and tools since 1.2.3. It bundles LVGL (MIT), SQLite (public
   domain), jsmn (MIT), md5 (public domain), and Montserrat / Source Han Sans / Font Awesome /
   IBM Plex Mono (as `diskos_mono`) / Doto (as `diskos_dot`) and the theme fonts Inter, DSEG7 Classic, JetBrains Mono,
-  Space Grotesk, IBM Plex Sans, Nunito, Courier Prime and Rubik Glitch (as `diskos_<theme>_*`),
+  Space Grotesk, IBM Plex Sans, Nunito, Courier Prime, Rubik Glitch and Google Sans Flex (as `diskos_<theme>_*`),
   plus Archivo (as `diskos_brand_disk_32` / `diskos_brand_os_32` for the boot-splash wordmark)
   (all OFL-1.1);
   see `ui/README.md` and `ui/licenses/`.
@@ -327,6 +327,7 @@ in `site/fonts/`; see [the font index](licenses/README.md#website-fonts).
   | **Nunito** (converted as `diskos_stone`) | SIL OFL 1.1 | `licenses/OFL-1.1-Nunito.txt` |
   | **Courier Prime** (converted as `diskos_zine`) | SIL OFL 1.1 | `licenses/OFL-1.1-CourierPrime.txt` |
   | **Rubik Glitch** (converted as `diskos_zine_glitch`) | SIL OFL 1.1 | `licenses/OFL-1.1-RubikGlitch.txt` |
+  | **Google Sans Flex** (converted as `diskos_m3e`; "Google Sans Flex" is a Google trademark, no Reserved Font Name) | SIL OFL 1.1 | `licenses/OFL-1.1-GoogleSansFlex.txt`, `licenses/OFL-1.1-GoogleSansFlex.TRADEMARKS.md` |
   | **Noto Sans** and, new in 1.2.2, **Noto Sans Hebrew** (converted as `font_intl_14` to `font_intl_20`; Latin-extended, Greek, Cyrillic and Hebrew glyphs) | SIL OFL 1.1 | `licenses/OFL-1.1-NotoSans.txt` |
   | **Font Awesome Free** glyphs (via LVGL `LV_SYMBOL_*`) | OFL 1.1 (fonts) + CC-BY 4.0 (icons) | `licenses/OFL-1.1-FontAwesome.txt`, `licenses/CC-BY-4.0.txt` |
 

@@ -37,6 +37,10 @@ FONTS = {
              ('bold', 'concepts/CourierPrime-Bold.ttf', None, (16, 20), TEXT),
              ('glitch', 'concepts/RubikGlitch-Regular.ttf', None, (26,), GLITCH),
              ('clk', 'concepts/CourierPrime-Bold.ttf', None, (50,), CLOCK)],
+    # Material 3 Expressive: Google Sans Flex, fully rounded (ROND 100), optical size pinned per face
+    'm3e': [('ui', 'm3e/GoogleSansFlex.ttf', {'ROND': 100, 'wght': 500, 'opsz': 18}, (12, 14, 16, 18, 20, 24), TEXT),
+            ('bold', 'm3e/GoogleSansFlex.ttf', {'ROND': 100, 'wght': 650, 'opsz': 28}, (22, 32), TEXT),
+            ('clk', 'm3e/GoogleSansFlex.ttf', {'ROND': 100, 'wght': 560, 'opsz': 96, 'wdth': 110}, (80,), CLOCK)],
     # the boot splash wordmark: a light "disk" and a bold "OS", only those letters
     'splash': [('light', 'concepts/Inter-VF.ttf', {'wght': 300}, (26,), '0x64,0x69,0x6B,0x73'),
                ('bold', 'concepts/Inter-VF.ttf', {'wght': 700}, (26,), '0x4F,0x53')],
