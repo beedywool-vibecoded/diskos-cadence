@@ -15,11 +15,16 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+m3_color_test: ../m3_color.c m3_color_test.c ../m3_color.h m3_color_vectors.h
+	$(CC) $(CFLAGS) -I.. ../m3_color.c m3_color_test.c -lm -o $@
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test m3_color_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	@echo "--- m3_color ---"
+	./m3_color_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test m3_color_test
