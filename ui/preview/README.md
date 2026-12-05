@@ -1,0 +1,51 @@
+# Host preview
+
+Runs the real diskOS UI (`main.c` and every screen, the same sources `mq_ui` is built from) on an x86-64 Linux PC,
+in a 360 x 360 SDL2 window with the Disc's round glass, or headless to a PNG. Nothing here is part of the device
+build: the device `Makefile` only gained three targets that call `preview/preview.mk`, and every output goes to
+`ui/out/preview/`.
+
+Needs: `gcc`, `g++`, `make`, `python3` with Pillow, `ffmpeg`, SDL2 and zlib development files.
+
+```sh
+make -C ui preview                         # build (first time: about 1 minute)
+make -C ui preview-run                     # open the window at Home
+make -C ui preview-run SCREEN=nowplaying   # or library, settings, quick, eq, lyrics, upnext...
+make -C ui preview-shots SHOTS=/tmp/shots PREFIX=default SCREENS="home nowplaying"
+DISKOS_PREVIEW_CONF="theme_preset=1" make -C ui preview-shots ...   # any diskos.conf key, e.g. the theme
+```
+
+| Input | Disc |
+|---|---|
+| Mouse (left button) | Touch |
+| Up / Down (or + / -) | Volume keys |
+| Space or Enter | Play/pause key |
+| Right / Left | Next / previous (the play key's double / triple press) |
+| P | Power key (screen off and on) |
+| Backspace or Esc, Home | Back, Home (preview extras) |
+| F12 | Save the screen as `diskos-preview-<time>.png` in the current folder |
+
+Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>` and `DISKOS_PREVIEW_SHOT_MS`
+(write the screen after that many ms, default 3500, then exit), `DISKOS_PREVIEW_INPUT="2600 tap 180 300; 3000 drag
+300 180 60 180"` (scripted touches), `DISKOS_PREVIEW_ZOOM` (window scale, default 2), `DISKOS_PREVIEW_TRACK`,
+`DISKOS_PREVIEW_POS_MS`, `DISKOS_PREVIEW_PAUSED=1` (the fake player's start state), `DISKOS_PREVIEW_QUIET=1`.
+The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
+
+## How it is put together
+
+- `display.c` replaces `fb_pan.c`: same partial rendering into 60-row bands, copied into a 360 x 360 frame that is
+  shown in the SDL window (outside the circle is masked) or written to a PNG (outside the circle is transparent).
+  The window is a small SDL2 backend of its own rather than LVGL's SDL driver, so the frame, the round mask and the
+  screenshots are exactly what the device flush produces.
+- `fake_player.c` stands in for the stock `mq_player` on the same POSIX message queues (`/ui`, `/player`) and frame
+  protocol (`docs/COMMAND_MAP.md`): a2 state and song JSON, a103 position, a714 volume, a607 mode; it answers play
+  list, play/pause/next/previous, seek, love, volume. No audio plays.
+- `host_shim.c` is linked with `-Wl,--wrap` so every absolute path lands in the sandbox (`ui/out/preview/root`), only
+  files inside the sandbox can be executed, `system()`/`popen()` start nothing, sockets are refused (no Wi-Fi, weather,
+  Cast or AirPlay traffic), `kill()` reaches only the preview's own children, and mount/reboot/clock changes are refused.
+  The preview never touches `/dev`, `/sys`, `/usr/data` or USB devices on the PC.
+- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and eight short silent songs (FLAC and MP3)
+  with generated covers, all made locally. The UI's own scanner indexes them into `song.db`, and the preview build of
+  `diskos-artdec` decodes their covers, as on the Disc.
+- `fake_sh.c` is the sandbox's `/bin/sh`: it runs nothing and only answers the boot check on the player's
+  `sysconfig.db`, which the sandbox does not have.

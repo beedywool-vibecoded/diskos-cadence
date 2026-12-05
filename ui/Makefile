@@ -295,3 +295,10 @@ include $(APP)/indic_fonts.mk
 $(SB_LIB): $(TLS_DIR)/build-sheenbidi.sh $(wildcard $(TLS_DIR)/SheenBidi-3.0.0.tar.gz)
 	SB_OUT="$(SB_OUT)" CROSS="$(CROSS)" sh $(TLS_DIR)/build-sheenbidi.sh mipsel
 $(OBJECT_OUT)/ipodos-native/indic_rtl.o $(APP)/indic_rtl.o: $(SB_LIB)
+
+# Host preview (x86-64 Linux, SDL2 or headless PNG): everything lives in preview/ and out/preview/, never in mq_ui.
+.PHONY: preview preview-run preview-shots
+preview:
+	$(MAKE) --no-print-directory -f $(APP)/preview/preview.mk all
+preview-run preview-shots:
+	$(MAKE) --no-print-directory -f $(APP)/preview/preview.mk $(patsubst preview-%,%,$@)

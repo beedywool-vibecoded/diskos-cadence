@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 diskOS contributors */
+/* Host preview only: replaces fb_pan.c (the /dev/fb0 driver) with the same LVGL display, partial rendering into
+ * 60-row bands copied into one persistent 360x360 frame, shown either in an SDL2 window with the Disc's round mask
+ * or kept in memory and written to a PNG (headless).
+ *
+ * Environment (see ui/preview/README.md):
+ *   DISKOS_PREVIEW_HEADLESS=1       no window
+ *   DISKOS_PREVIEW_SHOT=<file.png>  write the screen to this PNG after DISKOS_PREVIEW_SHOT_MS (default 3500) and exit
+ *   DISKOS_PREVIEW_INPUT="<ms> tap X Y; <ms> drag X1 Y1 X2 Y2; ..."  scripted touches (milliseconds from start)
+ *   DISKOS_PREVIEW_ZOOM=<n>         window scale (default 2)
+ * Window keys = the Disc's buttons: Up/Down volume, Space play/pause, Right/Left next/previous (double/triple press),
+ * P power (screen off/on). Extras: Backspace = Back, Home = Home, F12 = PNG of the screen in the current folder. */
+#include "fb_pan.h"
+#include "screens.h"
+#include <SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <zlib.h>
+
+#define W 360
+#define H 360
+static uint32_t g_fb[W * H];
+static int g_headless;
+static SDL_Window *g_win;
+static SDL_Renderer *g_ren;
+static SDL_Texture *g_tex;
+static uint32_t g_start;
+static lv_indev_t *g_ptr;
+static int g_mx, g_my, g_down;
+
+void fake_player_start(void);
+void fake_player_key(int key);
+
+static uint32_t tick_cb(void){
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u);
+}
+static int inside(int x, int y){ int dx = 2 * x + 1 - W, dy = 2 * y + 1 - H; return dx * dx + dy * dy <= W * W; }
+
+FILE *__real_fopen(const char *, const char *);   /* host_shim.c wraps fopen */
+/* ---- PNG (RGBA, outside the glass transparent) ---- */
+static void be32(unsigned char *p, uint32_t v){ p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void chunk(FILE *f, const char *type, const unsigned char *d, uint32_t n){
+    unsigned char h[8]; be32(h, n); memcpy(h + 4, type, 4); fwrite(h, 1, 8, f);
+    if(n) fwrite(d, 1, n, f);
+    uLong c = crc32(0, (const Bytef *)type, 4); if(n) c = crc32(c, d, n);
+    unsigned char t[4]; be32(t, (uint32_t)c); fwrite(t, 1, 4, f);
+}
+int preview_write_png(const char *path){
+    size_t raw_n = (size_t)H * (1 + W * 4);
+    unsigned char *raw = malloc(raw_n), *z = NULL;
+    if(!raw) return -1;
+    for(int y = 0; y < H; y++){
+        unsigned char *r = raw + (size_t)y * (1 + W * 4); *r++ = 0;
+        for(int x = 0; x < W; x++){
+            uint32_t p = g_fb[y * W + x];
+            *r++ = p >> 16; *r++ = p >> 8; *r++ = p; *r++ = inside(x, y) ? 255 : 0;
+        }
+    }
+    uLongf zn = compressBound(raw_n); z = malloc(zn);
+    FILE *f = z ? __real_fopen(path, "wb") : NULL;   /* a path on this PC, not in the sandbox */
+    if(!f || compress2(z, &zn, raw, raw_n, 9) != Z_OK){ if(f) fclose(f); free(raw); free(z); return -1; }
+    static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    fwrite(sig, 1, 8, f);
+    unsigned char ih[13]; be32(ih, W); be32(ih + 4, H); ih[8] = 8; ih[9] = 6; ih[10] = ih[11] = ih[12] = 0;
+    chunk(f, "IHDR", ih, 13); chunk(f, "IDAT", z, (uint32_t)zn); chunk(f, "IEND", NULL, 0);
+    fclose(f); free(raw); free(z);
+    return 0;
+}
+
+/* ---- window ---- */
+static void present(void){
+    if(!g_tex) return;
+    void *px; int pitch;
+    if(SDL_LockTexture(g_tex, NULL, &px, &pitch)) return;
+    for(int y = 0; y < H; y++){
+        uint32_t *o = (uint32_t *)((char *)px + (size_t)y * pitch);
+        for(int x = 0; x < W; x++) o[x] = inside(x, y) ? (0xFF000000u | g_fb[y * W + x]) : 0xFF26262Au;
+    }
+    SDL_UnlockTexture(g_tex);
+    SDL_RenderClear(g_ren); SDL_RenderCopy(g_ren, g_tex, NULL, NULL); SDL_RenderPresent(g_ren);
+}
+static void flush_cb(lv_display_t *d, const lv_area_t *a, uint8_t *px){
+    const uint32_t *s = (const uint32_t *)px; int w = a->x2 - a->x1 + 1;
+    for(int y = a->y1; y <= a->y2; y++) if(y >= 0 && y < H)
+        memcpy(&g_fb[y * W + a->x1], s + (size_t)(y - a->y1) * w, (size_t)w * 4);
+    if(lv_display_flush_is_last(d)) present();
+    lv_display_flush_ready(d);
+}
+
+/* ---- touch: the mouse, or the scripted input ---- */
+typedef struct { uint32_t at; int kind; int x1, y1, x2, y2; } step_t;   /* kind 0 tap, 1 drag */
+static step_t g_steps[32]; static int g_nsteps;
+static void parse_input(const char *s){
+    while(s && *s && g_nsteps < 32){
+        step_t st = {0}; char kind[8] = "";
+        int used = 0;
+        if(sscanf(s, " %u %7s %d %d%n", &st.at, kind, &st.x1, &st.y1, &used) >= 4){
+            st.kind = !strcmp(kind, "drag");
+            if(st.kind){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
+            g_steps[g_nsteps++] = st;
+        }
+        s = strchr(s, ';'); if(s) s++;
+    }
+}
+static void ptr_read(lv_indev_t *in, lv_indev_data_t *data){
+    (void)in;
+    if(g_nsteps){
+        uint32_t t = tick_cb() - g_start; data->state = LV_INDEV_STATE_RELEASED; data->point.x = g_mx; data->point.y = g_my;
+        for(int i = 0; i < g_nsteps; i++){
+            step_t *s = &g_steps[i];
+            uint32_t len = s->kind ? 300 : 80;
+            if(t >= s->at && t < s->at + len){
+                float k = s->kind ? (float)(t - s->at) / len : 0;
+                g_mx = s->x1 + (int)((s->x2 - s->x1) * k); g_my = s->y1 + (int)((s->y2 - s->y1) * k);
+                data->state = LV_INDEV_STATE_PRESSED; data->point.x = g_mx; data->point.y = g_my;
+            }
+        }
+        return;
+    }
+    data->point.x = g_mx; data->point.y = g_my;
+    data->state = g_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+lv_indev_t *preview_pointer_indev(void){
+    if(!g_ptr){ g_ptr = lv_indev_create(); lv_indev_set_type(g_ptr, LV_INDEV_TYPE_POINTER); lv_indev_set_read_cb(g_ptr, ptr_read); }
+    return g_ptr;
+}
+
+static void shot_now(const char *path){
+    if(preview_write_png(path) == 0) fprintf(stderr, "[preview] wrote %s\n", path);
+    else fprintf(stderr, "[preview] could not write %s\n", path);
+}
+static void events_cb(lv_timer_t *t){
+    (void)t;
+    SDL_Event e;
+    while(SDL_PollEvent(&e)){
+        switch(e.type){
+        case SDL_QUIT: exit(0);
+        case SDL_MOUSEBUTTONDOWN: if(e.button.button == SDL_BUTTON_LEFT){ g_down = 1; g_mx = e.button.x; g_my = e.button.y; } break;
+        case SDL_MOUSEBUTTONUP: if(e.button.button == SDL_BUTTON_LEFT){ g_down = 0; g_mx = e.button.x; g_my = e.button.y; } break;
+        case SDL_MOUSEMOTION: g_mx = e.motion.x; g_my = e.motion.y; break;
+        case SDL_WINDOWEVENT: if(e.window.event == SDL_WINDOWEVENT_EXPOSED) present(); break;
+        case SDL_KEYDOWN:
+            switch(e.key.keysym.sym){
+            case SDLK_UP: case SDLK_PLUS: case SDLK_EQUALS: case SDLK_KP_PLUS: fake_player_key('u'); break;
+            case SDLK_DOWN: case SDLK_MINUS: case SDLK_KP_MINUS: fake_player_key('d'); break;
+            case SDLK_SPACE: case SDLK_RETURN: if(!e.key.repeat) fake_player_key('p'); break;
+            case SDLK_RIGHT: if(!e.key.repeat) fake_player_key('n'); break;
+            case SDLK_LEFT: if(!e.key.repeat) fake_player_key('b'); break;
+            case SDLK_p: if(!e.key.repeat) fake_player_key('w'); break;
+            case SDLK_BACKSPACE: case SDLK_ESCAPE: screen_back(); break;
+            case SDLK_HOME: screen_home(); break;
+            case SDLK_F12: { char n[64]; snprintf(n, sizeof n, "diskos-preview-%ld.png", (long)time(NULL)); shot_now(n); break; }
+            default: break;
+            }
+            break;
+        default: break;
+        }
+    }
+}
+static void shot_cb(lv_timer_t *t){
+    (void)t;
+    lv_refr_now(NULL);
+    shot_now(getenv("DISKOS_PREVIEW_SHOT"));
+    exit(0);
+}
+
+lv_display_t *fbpan_create(const char *dev){
+    (void)dev;
+    g_headless = getenv("DISKOS_PREVIEW_HEADLESS") != NULL;
+    fake_player_start();   /* first: it forks its stand-in process before SDL starts any thread */
+    lv_tick_set_cb(tick_cb);
+    g_start = tick_cb();
+    if(!g_headless){
+        if(SDL_Init(SDL_INIT_VIDEO) != 0){ fprintf(stderr, "preview: SDL_Init: %s (use DISKOS_PREVIEW_HEADLESS=1)\n", SDL_GetError()); return NULL; }
+        int zoom = getenv("DISKOS_PREVIEW_ZOOM") ? atoi(getenv("DISKOS_PREVIEW_ZOOM")) : 2;
+        if(zoom < 1 || zoom > 6) zoom = 2;
+        g_win = SDL_CreateWindow("diskOS preview", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W * zoom, H * zoom,
+                                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        g_ren = g_win ? SDL_CreateRenderer(g_win, -1, 0) : NULL;
+        if(!g_ren){ fprintf(stderr, "preview: SDL window: %s\n", SDL_GetError()); return NULL; }
+        SDL_RenderSetLogicalSize(g_ren, W, H);   /* mouse coordinates arrive in 360x360 */
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+        g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, W, H);
+        lv_timer_create(events_cb, 10, NULL);
+    }
+    parse_input(getenv("DISKOS_PREVIEW_INPUT"));
+    if(getenv("DISKOS_PREVIEW_SHOT")){
+        int ms = getenv("DISKOS_PREVIEW_SHOT_MS") ? atoi(getenv("DISKOS_PREVIEW_SHOT_MS")) : 3500;
+        lv_timer_t *s = lv_timer_create(shot_cb, ms > 0 ? ms : 3500, NULL); lv_timer_set_repeat_count(s, 1);
+    }
+    #define BAND_ROWS 60
+    size_t bufsz = (size_t)W * BAND_ROWS * 4;
+    uint8_t *b1 = aligned_alloc(64, bufsz), *b2 = aligned_alloc(64, bufsz);
+    lv_display_t *d = lv_display_create(W, H);
+    lv_display_set_color_format(d, LV_COLOR_FORMAT_XRGB8888);
+    lv_display_set_flush_cb(d, flush_cb);
+    lv_display_set_buffers(d, b1, b2, bufsz, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    return d;
+}
+void fbpan_set_rotation(int v){ (void)v; if(lv_display_get_default()) lv_obj_invalidate(lv_screen_active()); }
+void fbpan_bind_touch(lv_indev_t *indev){ (void)indev; }

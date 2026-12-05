@@ -4,6 +4,12 @@ How to build, deploy, and iterate on the diskOS UI (`mq_ui`) on real hardware. F
 UI changes you do **not** need the installer or a reflash. Build, push over SSH, hot-reload. A reboot
 restores the selected signed update or flashed build.
 
+## 0. Preview on a PC (no Disc needed)
+
+`make -C ui preview-run` runs the real UI on x86-64 Linux in a round 360 x 360 SDL2 window, with a fake player
+and a small generated library; `make -C ui preview-shots` writes headless PNGs. See
+[`ui/preview/README.md`](../ui/preview/README.md).
+
 ## 1. Build the binary
 
 Use the pinned Docker builder (Linux and macOS, Intel or Apple Silicon):
