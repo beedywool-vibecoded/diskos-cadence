@@ -108,15 +108,17 @@ EXPLICIT += [
 ]
 
 
-# Material 3 Expressive (Wear OS round-screen language): a violet seed's tonal palette. On the Disc the kit
-# (theme_kit_m3e.c) re-derives primary / secondary / tertiary containers from each cover at runtime.
+# Material: the owner's kit design rules (Material 3 Expressive / Material You). These are the Blue seed's tonal spot
+# roles (the kit's default for the Disc); at startup the kit (theme_kit_m3e.c) computes the whole palette from the chosen
+# seed (m3_color.c), so these only show in the theme list's preview dots.
 EXPLICIT += [
-    ('expressive', {
-        'dark': seed(0x0B0A0F, 0x1D1B22, 0x2B2930, 0x36343B, 0xE6E0E9, 0xCAC4D0, 0x948F99, 0xD0BCFF, 0x381E72,
-                     0x49454F, 0x1D1B22, 0xEFB8C8, 0xCCC2DC, 0x4F378B, selected=0x4A4458, connected=0x4F378B,
-                     sw_knob=0x381E72, sw_off=0x938F99),
-        'light': seed(0xFEF7FF, 0xF3EDF7, 0xECE6F0, 0xE6E0E9, 0x1D1B20, 0x49454F, 0x6B6672, 0x65558F, 0xFFFFFF,
-                      0xCAC4D0, 0xF3EDF7, 0x7D5260, 0x625B71, 0xE9DDFF, selected=0xE8DEF8, sw_knob=0xFFFFFF),
+    ('material', {
+        'dark': seed(0x111418, 0x272A2F, 0x32353A, 0x43474E, 0xE1E2E8, 0xC3C6CF, 0xC3C6CF, 0xA0CAFD, 0x003258,
+                     0x43474E, 0x111418, 0xD7BEE4, 0x523F5F, 0x3B4858, selected=0x3B4858, connected=0x3B4858,
+                     sw_knob=0x003258, sw_off=0x8D9199),
+        'light': seed(0xF8F9FF, 0xE6E8EE, 0xE1E2E8, 0xC3C6CF, 0x191C20, 0x43474E, 0x43474E, 0x36618E, 0xFFFFFF,
+                      0xC3C6CF, 0xF8F9FF, 0x6B5778, 0xF3DAFF, 0xD7E3F8, selected=0xD7E3F8, sw_knob=0xFFFFFF,
+                      sw_off=0x73777F),
     }),
 ]
 

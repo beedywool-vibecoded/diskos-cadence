@@ -15,9 +15,13 @@ make -C ui preview-shots SHOTS=/tmp/shots PREFIX=default SCREENS="home nowplayin
 DISKOS_PREVIEW_CONF="theme_preset=1" make -C ui preview-shots ...   # any diskos.conf key, e.g. the theme
 ```
 
-The theme is the `theme_preset` key: 0 is the default (halo), 8 is Expressive (Material 3 Expressive,
-`theme_kit_m3e.c`); add `theme_variant=1` for the light palette. Keys given this way stay in the sandbox's
-`diskos.conf` until changed. `docs/assets/m3e/` has screenshots of both themes made this way.
+The theme is the `theme_preset` key: 0 is the default (halo), 8 is Material (the owner's kit design rules,
+`theme_kit_m3e.c`); add `theme_variant=1` for the light palette. Separate several keys with `;`
+(`DISKOS_PREVIEW_CONF="theme_preset=8;m3_seed=10"`). Material's own keys: `m3_seed` (0 to 9 = the kit's seeds Violet,
+Teal, Blue, Rose, Green, Orange, Red, Indigo, Olive, Slate; 2 = Blue, the default; 10 = from the cover) and
+`m3_cover_only=1` (Now Playing as the turning cover alone). `DISKOS_M3E_FRAMETIME=1` shows the cover view's cost per
+frame (rotation + LVGL's redraw, ms) on the screen; it is also logged every 3 s. Keys given this way stay in the
+sandbox's `diskos.conf` until changed. `docs/assets/m3e/` has screenshots made this way.
 
 | Input | Disc |
 |---|---|

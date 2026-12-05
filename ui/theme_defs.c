@@ -22,6 +22,7 @@ LV_FONT_DECLARE(diskos_dot_28)
 
 extern const theme_kit_t theme_kit_something, theme_kit_hifi, theme_kit_term, theme_kit_bauh, theme_kit_blue,
                          theme_kit_stone, theme_kit_zine, theme_kit_m3e;
+int m3e_palette(int variant, uint32_t seed, uint32_t pal[THEME_CLR_COUNT]);   /* theme_kit_m3e.c */
 
 static const theme_def_t DEFS[] = {
     { .name = "something",
@@ -77,14 +78,16 @@ static const theme_def_t DEFS[] = {
                 F(UI_24, diskos_zine_ui_24, 24), F(HEADER, diskos_zine_glitch_26, 26), F(CLOCK, diskos_zine_clk_50, 50),
                 F(SAVER_CLOCK, diskos_zine_clk_50, 50), F(DATE, diskos_zine_bold_16, 16) },
       .texture = THEME_TEX_PAPER, .title_case = THEME_CASE_UPPER, .fixed_accent = 1, .kit = &theme_kit_zine },
-    { .name = "expressive",   /* Material 3 Expressive: Google Sans Flex, tones from the cover (theme_kit_m3e.c) */
+    { .name = "material",   /* the owner's kit design rules: seed palette, Google Sans Flex, Material Symbols (theme_kit_m3e.c) */
       .font = { F(UI_12, diskos_m3e_ui_12, 12), F(UI_14, diskos_m3e_ui_14, 14), F(USER_14, diskos_m3e_ui_14, 14),
                 F(UI_16, diskos_m3e_ui_16, 16), F(USER_16, diskos_m3e_ui_16, 16), F(UI_18, diskos_m3e_ui_18, 18),
                 F(USER_18, diskos_m3e_ui_18, 18), F(UI_20, diskos_m3e_ui_20, 20), F(USER_20, diskos_m3e_ui_20, 20),
-                F(UI_22, diskos_m3e_bold_22, 22), F(UI_24, diskos_m3e_ui_24, 24), F(HEADER, diskos_m3e_bold_22, 22),
-                F(HEADER_SM, diskos_m3e_ui_18, 18), F(CLOCK, diskos_m3e_clk_80, 80), F(SAVER_CLOCK, diskos_m3e_clk_80, 80),
-                F(DATE, diskos_m3e_ui_16, 16) },
-      .texture = THEME_TEX_NONE, .title_case = THEME_CASE_KEEP, .fixed_accent = 0, .kit = &theme_kit_m3e },
+                F(UI_22, diskos_m3e_title_22, 22), F(UI_24, diskos_m3e_ui_24, 24), F(UI_28, diskos_m3e_title_28, 28),
+                F(HEADER, diskos_m3e_title_22, 22), F(HEADER_SM, diskos_m3e_ui_18, 18),
+                F(CLOCK, diskos_m3e_clk_72, 72), F(SAVER_CLOCK, diskos_m3e_clk_72, 72), F(DATE, diskos_m3e_ui_16, 16),
+                F(ICON_20, diskos_m3e_icon_20, 20), F(ICON_28, diskos_m3e_icon_28, 28) },
+      .texture = THEME_TEX_NONE, .title_case = THEME_CASE_KEEP, .fixed_accent = 0, .kit = &theme_kit_m3e,
+      .palette = m3e_palette },
 };
 
 const theme_def_t *theme_def_find(const char *name){

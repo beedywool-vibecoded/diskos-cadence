@@ -328,6 +328,7 @@ in `site/fonts/`; see [the font index](licenses/README.md#website-fonts).
   | **Courier Prime** (converted as `diskos_zine`) | SIL OFL 1.1 | `licenses/OFL-1.1-CourierPrime.txt` |
   | **Rubik Glitch** (converted as `diskos_zine_glitch`) | SIL OFL 1.1 | `licenses/OFL-1.1-RubikGlitch.txt` |
   | **Google Sans Flex** (converted as `diskos_m3e`; "Google Sans Flex" is a Google trademark, no Reserved Font Name) | SIL OFL 1.1 | `licenses/OFL-1.1-GoogleSansFlex.txt`, `licenses/OFL-1.1-GoogleSansFlex.TRADEMARKS.md` |
+  | **Material Symbols Rounded** glyphs (converted into the `diskos_m3e` faces; outlined and filled icons of the material theme) | Apache 2.0 | `licenses/Apache-2.0-MaterialSymbols.txt` |
   | **Noto Sans** and, new in 1.2.2, **Noto Sans Hebrew** (converted as `font_intl_14` to `font_intl_20`; Latin-extended, Greek, Cyrillic and Hebrew glyphs) | SIL OFL 1.1 | `licenses/OFL-1.1-NotoSans.txt` |
   | **Font Awesome Free** glyphs (via LVGL `LV_SYMBOL_*`) | OFL 1.1 (fonts) + CC-BY 4.0 (icons) | `licenses/OFL-1.1-FontAwesome.txt`, `licenses/CC-BY-4.0.txt` |
 
