@@ -90,7 +90,6 @@ static void track(lv_obj_t **slot, lv_obj_t *o){
     *slot = o;
     if(o) lv_obj_add_event_cb(o, forget_cb, LV_EVENT_DELETE, slot);
 }
-static int anim_ms(int ms){ return screen_anim_on() ? ms : 0; }
 
 /* a spring for shape changes: radius and size follow an overshoot path */
 static const lv_style_prop_t SHAPE_PROPS[] = { LV_STYLE_RADIUS, LV_STYLE_TRANSFORM_WIDTH, LV_STYLE_TRANSFORM_HEIGHT,
