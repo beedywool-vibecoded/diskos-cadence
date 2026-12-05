@@ -736,6 +736,7 @@ static void apply_accent(void)
      * (hardcoded-pink) accent: Home's now-playing capsule + the saver decorations. */
     home_set_accent(accent);
     saver_set_accent(accent);
+    if(theme_kit()->accent) theme_kit()->accent(accent);
 }
 
 /* the live accent (user-picked static, or the album-derived dynamic colour). Other

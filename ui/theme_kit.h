@@ -171,6 +171,8 @@ typedef struct theme_kit {
     int saver_mer_apart;                      /* the saver's AM/PM beside the digits instead of in the clock face: 1 = in a small
                                                * text face (hi-fi: its segment face has no letters), 2 = in the theme's date
                                                * face (bauhaus: as on its Home, and "5:53 PM" was too wide for the saver) */
+    void (*accent)(lv_color_t accent);        /* the live accent changed (album art / user pick): a theme deriving
+                                               * its own tones from it repaints (ui.c apply_accent, last) */
 } theme_kit_t;
 
 const theme_kit_t *theme_kit(void);          /* the active theme's kit, entries already resolved (never NULL) */
