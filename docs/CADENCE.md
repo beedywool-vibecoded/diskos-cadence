@@ -1,0 +1,1282 @@
+# Cadence on the Disc: protocol spec (draft 1)
+
+This document specifies how a FiiO Snowsky Disc running diskOS (`mq_ui`, C/LVGL in `ui/`, driving
+the stock `mq_player` over POSIX mqueue IPC) talks to **Cadence**, the owner's self-hosted music
+server (Express 5 + Vue 3, TypeScript; songs from Google Drive, Telegram, Nextcloud, Navidrome and
+songs added in the app).
+
+It is a spec only: no code exists yet on either side. Every endpoint below is marked **REUSED**
+(exists in Cadence today, path and file cited), **EXTENDED** (exists, needs a small change) or
+**NEW** (must be added to Cadence later). Facts not checked against source are marked
+**unverified**.
+
+Paths starting with `server/` or `web/` or `docs/` in Cadence context refer to the Cadence repo
+(`/home/beedy/Documents/Projects/cadence`). Paths starting with `ui/` refer to this repo.
+
+---
+
+## 1. Requirements (owner decisions)
+
+| # | Requirement |
+|---|---|
+| R1 | The Disc talks **only** to Cadence. Cadence reads the sources (Drive, Telegram, Navidrome, Nextcloud) and transcodes with ffmpeg on the server. |
+| R2 | **Stream** songs from Cadence. |
+| R3 | **Sync** songs to the microSD card for offline listening, in a mode the user picks: (a) liked songs + playlists marked "Keep on Disc", (b) the whole library under a size cap, (c) songs picked by hand. |
+| R4 | **Remote control**: the Cadence web app sees the Disc as a device and can send play, pause, next, previous, seek, volume and "play this". |
+| R5 | **Play reporting**: plays on the Disc go into Cadence's own play history (`/api/history`). Cadence has no Last.fm scrobbling any more; "scrobble" here means Cadence's history only. |
+| R6 | Fit the hardware: 2.4 GHz-only Wi-Fi (BCM43438), Ingenic X2000 MIPS32 CPU, Linux 4.4, 117.5 MiB RAM (`docs/HARDWARE.md`), 360x360 round screen, Wi-Fi often off, RTC clock possibly wrong after battery drain. |
+| R7 | **Discord Rich Presence** from the Disc, through Cadence only: the Disc never talks to Discord. It sends its now-playing state to Cadence on the same live channel as remote control, and Cadence drives the presence exactly as it does for the web app. A per-Disc "Show on Discord" switch. Offline means no presence (plays still queue). |
+
+---
+
+## 2. What exists today
+
+### 2.1 Cadence (read from source)
+
+| Topic | What Cadence does today | Where |
+|---|---|---|
+| Accounts | BlackLight SSO, session cookie; `AUTH=none` for local dev. Kit error answers are `{ detail, code? }`. | `server/src/index.ts`, `README.md` |
+| Device tokens | The Android bridge: the web makes a one-time code (24 random bytes, 5 min, single use, in memory), the app trades it at `POST /api/android/link` for a long-lived bearer token `cd_<32 bytes base64url>`. Only the token's SHA-256 is stored (`android_devices`: id, sub, token_hash, name, created, last_used). `requireDevice` checks `Authorization: Bearer`, re-checks the account allowlist, bumps `last_used` at most once a minute, answers 401 `{ code: "device_unlinked" }`. Unlink = row deleted. No rotation. | `server/src/android/devices.ts`, `android/routes.ts` |
+| Personal API tokens | Kit tokens with scopes; only `playlists:read` exists (Beacon). | `server/src/index.ts` (`tokens`, `scoped`) |
+| Song identity | `"<source>:<id>"` everywhere (likes key, history key, live queue). Sources: `added` (id = 12-char base64url, `randomBytes(9)`), `drive` (Drive file id), `telegram` (message id), `nextcloud` (base64url of the path), `navidrome` (Subsonic id), `device` / `local` (only on one browser). | `routes/likes.ts` (`likeKey`), `songs/store.ts`, `web/src/lib/homeData.ts` (`stableKey`) |
+| Library | There is **no server-side merged library**. The browser merges `/api/songs`, `/api/drive/tracks`, `/api/telegram/tracks`, `/api/files/tracks`, `/api/navidrome/songs` and dedupes (same id, or same title, artist and length). Lists are cached server-side (`sources/listCache.ts`) and ETag'd. Telegram lists 200 files at most, Navidrome 5000 at most. Drive files are listed with `artist: "On Google Drive"`, `duration: 0` (no tags server-side). | `docs/library.md`, `sources/*.ts`, `storage/savedMusic.ts` |
+| Streaming | Per-source proxies, Range passed through, **no transcoding**: `/api/songs/stream/:id`, `/api/drive/stream/:id`, `/api/telegram/stream/:id`, `/api/files/stream/:id`, `/api/navidrome/stream/:id`. One dispatcher by `(source, id)`: `streamShared()`. Drive/Telegram read ahead into memory: `POST /api/stream/ahead { tracks }` (3 max). | `routes/songs.ts`, `routes/shared.ts`, `routes/ahead.ts` |
+| ffmpeg | Present in the server image. Used for cover thumbnails (`mjpeg`, so baseline JPEG), yt-dlp, sound analysis. Not used for audio transcoding. | `songs/art.ts`, `recs/decode.ts` |
+| Covers | Kept once per picture hash: `GET /api/songs/art/:hash?s=128|256|512|768` (immutable cache). Navidrome covers via `/api/navidrome/cover/:id`. Collection covers `/api/covers/:kind/:key/art`. | `songs/art.ts`, `routes/songs.ts`, `routes/covers.ts` |
+| Likes | `GET /api/likes`, `PUT /api/likes { track }`, `DELETE /api/likes/:key`. Whole track record kept. | `routes/likes.ts` |
+| Playlists | Per account, self-contained track records, 2000 tracks max, `updated` timestamp. `GET /api/playlists`, `GET /api/playlists/:id`, edits. Smart playlists are rules evaluated **in the browser** only. | `routes/playlists.ts`, `smart/rules.ts` |
+| Play history | `POST /api/history { plays, device }` (500 max per batch, idempotent by play id, a play only grows). Android: `POST /api/android/app/plays { plays }` with the device token, `device: "android"`. Play: `{ id, at, kind, key, track, listened, length }`; `id` matches `^[\w.:-]{6,80}$`; `at` in ms, refused if before 2020-01-01 or more than a day ahead; `listened`/`length` in seconds. `counted` is computed server-side (> 30 s long, heard half or 4 min). Allowed devices: `web`, `phone`, `android`. | `routes/history.ts`, `history/plays.ts`, `history/rule.ts`, `docs/history.md` |
+| Live channel | **Server-Sent Events**, not WebSocket: `GET /api/live/stream?tab=&name=&kind=` (`retry: 1000`, comment ping every 25 s, every event carries the server's `now`). `POST /api/live/state`, `/take`, `/send`; `GET /api/live/time` -> `{ now }`. In memory only. Tab kinds: `phone`, `computer`. Commands sent to a tab today: `pause` and `play { state }`. | `routes/live.ts`, `live/hub.ts`, `live/devices.ts`, `docs/devices.md` |
+| Cast | Signed, 3-hour sealed addresses `/pub/cast/<token>` for one song, Range passed through. | `routes/cast.ts` |
+| Offline (web) | Per-browser "Keep saved": liked songs + chosen playlists, Wi-Fi only, size counted at length x 320 kbps (8 MB unknown), 200 MB kept free, drop only songs it fetched itself, never drop when a list could not be read. | `docs/offline.md` |
+| Discord presence | Set **server-side** through Discord headless sessions after a one-time OAuth link (Settings > Discord). The browser posts what plays: `POST /api/discord/presence { title, artist, album, art, coverHash, duration, position, paused }` or `{ clear: true }` -> `{ ok, cover, coverMissing }`. Covers go to Discord as sealed public `/pub/art/<token>` links (`sources/presenceArt.ts`); a cover the server has no copy of is uploaded once with `POST /api/discord/cover` (raw JPEG/PNG/WebP, 256 KB max) -> `{ hash }` (SHA-256 hex, kept in memory a day; `coverMissing: true` asks for it again). The **browser** drives the timing: "Show on Discord" is per browser (localStorage), a 5-minute refresh while playing (sessions last about 20 min), and a clear after a pause grace. `docs/discord.md` says 30 s; `web/src/lib/discord.ts` has `PAUSE_GRACE = 3 * 60_000` (3 min). No presence when Cadence has no public https address (text only). | `docs/discord.md`, `routes/discord.ts`, `sources/discord.ts`, `sources/presenceArt.ts`, `web/src/lib/discord.ts` |
+| Body limit | JSON bodies are capped at about 100 kB by the kit (except a few routes). | `server/src/index.ts` (`ownBody` comment) |
+| File fingerprint | SHA-256 over size (8 bytes BE) + first MiB + last MiB. | `songs/store.ts` (`hashFile`) |
+
+### 2.2 diskOS (read from source)
+
+| Topic | Fact | Where |
+|---|---|---|
+| SD card root | `/tmp/sdcard` (mount point checked in `/proc/mounts`) | `ui/system.c`, `ui/system.h` |
+| Internal data | `/usr/data` (config `/usr/data/diskos.conf`, Last.fm queue `/usr/data/lastfm.queue`) | `ui/config.c`, `ui/lastfm.c` |
+| Library DB | `/usr/data/fiio/db/song.db` (SQLite; `SONG`, `CUSTOM_PLAYLIST`, `PLAYLIST_INFO`, `MY_LOVE`, `MEMORY_PLAY`, diskOS tables). Playlists and favourites are keyed by PATH and survive a rescan. | `ui/scanner.c`, `ui/musicdb.c` |
+| Scanner | diskOS's own (`scanner_start()`, worker thread, full walk that rebuilds `SONG`). Stock 0622 scan is a no-op. Dot-directories are not indexed; root `.diskos` is diskOS's cache. | `ui/scanner.h`, `ui/scanner.c` (around line 2166) |
+| Indexed formats | mp3, flac, wav, m4a, aac, ogg, opus, oga, ape, aif/aiff, wma, dsf, dff, dts (+ m4b books, cue, SACD iso) | `ui/scanner.c` `is_audio()` |
+| Decoder | `mq_player` decodes with libavcodec 58 (ffmpeg). Known issue: some **mono** FLAC, MP3 and Opus files play slowed down; mono Opus to mono Opus can keep the old Now Playing. | `docs/HARDWARE.md` 4.4, `README.md` |
+| Playing a path | Play-by-list (`0100`) over song.db lists. A single path is played through the reserved list slot (`mdb_reserved_slot_set(path)`, `LIST_ID -1000`); a path that is **not** in `SONG` gets a bare-path row ("the player only needs PATH to decode"), proven for audiobooks. Seek `0103` (ms), play/pause `0201`, volume `0715` (0..120). | `ui/musicdb.h`, `ui/musicdb.c` (~2007-2030), `docs/COMMAND_MAP.md`, `ui/ipc.h` |
+| Playing an HTTP URL | **Unverified and not assumed.** The stock player has DLNA/AirPlay receiver modes (`0657` 0A..0C) that fetch over the network, but those are separate work modes outside diskOS's library UI. No local-mode "play this URL" command is known. | `docs/COMMAND_MAP.md` |
+| Playlists | `mdb_playlist_create/add_song/remove_at/rename/delete`; `.m3u/.m3u8` import from the card skips names that already exist; export writes `/tmp/sdcard/<name>.m3u`. | `ui/musicdb.h` |
+| Covers | `diskos-artdec` (stb_image): embedded picture from MP3, FLAC, MP4/M4A, WAV, or a sibling `cover.jpg`/`folder.jpg`/...; makes 148 px cover, 42 px thumb, 360 px blurred backdrop. Picture limits: 8 MiB, 4096 px a side. **Ogg/Opus embedded pictures are not read** (not in its input list). | `ui/tools/diskos_artdec.c`, `ui/art.c` |
+| TLS | mbedTLS 3.6.7 built in, TLS 1.2 + 1.3 client, X.509 parsing, SNI, ECDHE, AES-GCM, ChaCha20. `MBEDTLS_HAVE_TIME_DATE` is **not** defined, so certificate validity dates are not checked (a wrong clock does not break TLS). `remote_tls.c` uses `VERIFY_NONE` and says "Not for HTTPS". No CA bundle found in the repo. | `ui/third_party/mbedconfig/diskos_mbedtls_config.h`, `ui/remote_tls.c` |
+| HTTP today | `wget` child processes (weather, netart, OTA). JSON parsing with `jsmn.h`. | `ui/weather.c`, `ui/netart.c`, `ui/ota.c`, `ui/jsmn.h` |
+| Offline queue pattern | Last.fm: one record per line in `/usr/data/lastfm.queue`, rewrite-to-tmp + fsync + rename to pop, 30-60 s backoff, scrobble rule = Cadence's rule (> 30 s, half or 4 min). | `ui/lastfm.c` |
+| QR + LAN setup page | Last.fm shows a QR, and can run a transient LAN web page to paste credentials from a phone. | `ui/lastfm.h` |
+| Charging | Player reports charging via `aa1f`; battery under `/sys/class/power_supply/cw221X-bat`. | `ui/ipc.h`, `ui/system.c` |
+| Clock | Set by hand (Settings > Date & Time, `hwclock -w`); stock V2.57 player may sync time over the network when Automatic Time is on. No NTP in diskOS code. | `ui/datetime.c`, `docs/PRIVACY.md` |
+
+---
+
+## 3. Architecture
+
+```
+                         Internet / LAN
+  +-----------------------------+            +-------------------------------------------+
+  | Snowsky Disc (diskOS)       |   HTTPS    | Cadence server (Express 5, Node 24)       |
+  |                             | <--------> |                                           |
+  |  mq_ui                      |            |  /api/disc/v1/*   (NEW, bearer token)     |
+  |   cadence_net  (mbedTLS     |  REST+SSE  |    link, hello, library, art, audio,      |
+  |     HTTP/1.1 client)        |            |    sync, live (SSE), state, plays         |
+  |   cadence_sync (worker)     |            |        |            |           |         |
+  |   cadence_live (SSE)        |            |        v            v           v         |
+  |   cadence_plays (queue)     |            |  live/hub.ts   history/plays  transcode   |
+  |   catalog.db (on card)      |            |  (REUSED)      (REUSED)       cache (NEW) |
+  |        |                    |            |        |                        |         |
+  |        v  mqueue IPC        |            |        v                        v         |
+  |  mq_player (stock, ffmpeg)  |            |  web app (Devices dialog,  sources: Drive,|
+  |        |                    |            |   Settings > Discs)        Telegram,      |
+  |  /tmp/sdcard/Cadence/...    |            |                            Navidrome,     |
+  |  /usr/data/cadence/...      |            |                            Nextcloud,     |
+  +-----------------------------+            |                            added songs    |
+                                             +-------------------------------------------+
+```
+
+- The Disc never talks to Drive, Telegram or Navidrome. It sees one API under `/api/disc/v1`.
+- All Disc network work runs on worker threads at low priority (like `netart.c`), never on the
+  LVGL thread and never inside `mq_player`.
+- Audio always reaches `mq_player` as a **local file**: either a synced file under
+  `/tmp/sdcard/Cadence/` or a stream cache file under `/tmp/sdcard/.diskos/cadence/stream/`.
+
+### 3.1 Versioning
+
+- Prefix: `/api/disc/v1`. Within v1, changes are additive only (new optional fields, new event
+  types, new endpoints). The Disc ignores unknown fields and unknown SSE events.
+- `GET /api/disc/v1/hello` returns `api: 1` and `minClient` (lowest diskOS-Cadence client version the
+  server still serves). A Disc below `minClient` shows "Update diskOS to use Cadence" and stops.
+- Breaking changes get `/api/disc/v2`; the server keeps v1 for at least one diskOS release cycle.
+- The Disc sends `User-Agent: diskOS-Cadence/<client version> (diskOS <version>; FW <stock fw>)`.
+
+### 3.2 Transport
+
+- **HTTPS required** for any non-private address. TLS 1.2 or 1.3 through the built-in mbedTLS.
+- **Plain HTTP allowed only** when the user turns on "Allow unencrypted (LAN only)" **and** the server
+  address resolves to an RFC 1918 / link-local / loopback address. Off by default. The server can
+  refuse it too (`DISC_ALLOW_HTTP=0`, default).
+- Certificate check: the Disc ships a small CA set (ISRG Root X1 and X2 cover Let's Encrypt; more can
+  be added) in `/opt/diskos/share/cadence-ca.pem` (NEW, Disc side). Optional extra CA or a pinned
+  SPKI SHA-256 for a self-signed LAN server, entered through the LAN setup page (section 4.3).
+  Because `MBEDTLS_HAVE_TIME_DATE` is off, validity dates are not checked: a Disc with a wrong
+  clock still connects. Trade-off: an expired certificate is also accepted. Accepted for v1.
+- HTTP/1.1, keep-alive, one connection for REST and one for the SSE stream. No HTTP/2.
+- Use an in-process HTTP client on mbedTLS (NEW module, Disc side), not `wget`: the protocol needs
+  request headers (Authorization, Range, If-None-Match), response headers (Date, ETag,
+  Content-Range, Repr-Digest) and hashing while writing to disk.
+- JSON bodies are UTF-8. Bulk lists are **NDJSON** (one JSON object per line,
+  `Content-Type: application/x-ndjson`) so the Disc parses line by line with `jsmn` in a fixed buffer
+  instead of holding megabytes in RAM. Max line length: 4096 bytes (the server truncates fields to
+  fit).
+- Compression: the Disc sends `Accept-Encoding: identity` unless its build has an inflater (stb's
+  zlib could do it; unverified). The server's `gzipJson` already only compresses when asked.
+- Timeouts (Disc): connect 8 s, TLS handshake 10 s, idle read 30 s for REST, 60 s for SSE.
+
+### 3.3 Errors
+
+Every error answer is the kit's shape:
+
+```json
+{ "detail": "This song is no longer on Google Drive.", "code": "song_gone" }
+```
+
+| Status | When | Disc reaction |
+|---|---|---|
+| 400 | Malformed request | Log, do not retry the same request |
+| 401 `device_unlinked` | Token unknown, revoked, or account no longer allowed | Forget the token, keep synced files and the play queue (section 9.6), show "Link again" |
+| 403 `disc_disabled` | The account turned off Disc access or this feature | Show the detail text, stop that feature |
+| 404 `song_gone` / `song_missing` | The song left its source | Skip; sync marks it failed, manifest will drop it |
+| 409 `link_pending` etc. | State conflict | See each endpoint |
+| 410 `cursor_expired` | Library cursor too old | Full resync from `cursor=` empty |
+| 413 | Batch too large | Halve the batch and retry |
+| 416 | Range beyond the file | Drop the `.part`, restart from 0 |
+| 426 `client_too_old` | Below `minClient` | Stop, ask for a diskOS update |
+| 429 `too_many` | Rate limit | Wait `Retry-After` seconds (default 30) |
+| 502 `source_error` | Drive/Telegram/Navidrome failed | Back off (section 3.4) |
+| 503 `transcoding` | Transcode not ready for a Range request | Wait `Retry-After`, then retry |
+| 5xx other | Server trouble | Back off |
+
+### 3.4 Retry and backoff (all Disc requests)
+
+Exponential backoff with full jitter: `delay = random(0, min(cap, base * 2^n))`, base 2 s, cap
+5 min for REST, cap 60 s for the SSE stream while the Disc is in use. Reset on any 2xx. A Wi-Fi
+connect event resets all backoff timers.
+
+### 3.5 Clock handling
+
+The Disc clock can be wrong (RTC lost after battery drain, or never set). The protocol never trusts
+it for anything stored on the server without a correction.
+
+1. **Offset measurement.** On every response the Disc records `offset = server_ms - local_ms`, where
+   `server_ms` is the JSON `now` field when present (`hello`, SSE events, `plays` answer) else the
+   `Date` header (1 s resolution), and `local_ms` is the wall clock at the midpoint of the request
+   (taken from `CLOCK_MONOTONIC` start/end, converted). Samples with a round trip over 2 s are
+   ignored; the lowest-RTT sample of the last 10 wins.
+2. **Boot epoch.** The Disc reads `/proc/sys/kernel/random/boot_id` at start. Each play records the
+   boot id and the monotonic ms at its start. A play whose boot has a measured offset gets an exact
+   server-time `at` (`at = wall_at_mono_ref + offset + (mono_start - mono_ref)`).
+3. **No offset in that boot** (Disc played offline, then rebooted before reaching Cadence): use the
+   device wall clock if it is plausible (year >= 2025 and not earlier than the last server time the
+   Disc saw, stored in `/usr/data/cadence/clock.json`). Mark the play `clock: "device"`.
+4. **Implausible clock**: mark `clock: "estimated"` and set `at` to the last known server time plus
+   the play's order (1 ms apart), so the order is kept and the server's "not before 2020" check
+   passes. The server may later show these plays as "time unknown" (NEW column, optional).
+5. The Disc **may** set its system clock from the measured offset when it differs by more than 2
+   minutes and Automatic Time is on (`settimeofday` + `hwclock -w`, the path `ui/datetime.c` uses).
+   Off by default in v1 (open question Q7).
+
+---
+
+## 4. Device linking
+
+### 4.1 Model
+
+A linked Disc is a **device record** on the server, owned by one account, with a long-lived bearer
+token. It follows the Android bridge pattern (`server/src/android/devices.ts`): only the token's
+SHA-256 is stored, the account allowlist is checked on every request, unlinking deletes the row.
+
+NEW table (Cadence):
+
+```sql
+CREATE TABLE IF NOT EXISTS disc_devices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sub TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  prev_token_hash TEXT,            -- old token during a rotation grace window
+  prev_valid_until INTEGER,
+  name TEXT NOT NULL,              -- "Snowsky Disc", user-editable
+  model TEXT NOT NULL,             -- "FiiO Snowsky Disc"
+  firmware TEXT NOT NULL,          -- "V2.57"
+  client TEXT NOT NULL,            -- "diskOS 1.2.2 / cadence 1"
+  caps TEXT NOT NULL,              -- JSON, see 4.4
+  settings TEXT NOT NULL DEFAULT '{}',  -- sync and remote settings, see 7.2 and 8.6
+  created INTEGER NOT NULL,
+  last_used INTEGER NOT NULL,
+  last_ip TEXT
+);
+```
+
+Token format: `dk_<32 random bytes base64url>` (distinct prefix from Android's `cd_` so a leaked
+token says what it is). A separate table, not `android_devices`, because the Disc needs extra
+columns and must not open the Android upload routes. (Merging both into one `devices` table with a
+`kind` column is a reasonable later cleanup.)
+
+### 4.2 Flow A (primary): the Disc shows a code
+
+This is the OAuth 2.0 Device Authorization Grant shape (RFC 8628), adapted. Nothing is typed on the
+Disc except the server address (once).
+
+```
+Disc                                   Cadence                         Web (signed in)
+ | POST /api/disc/v1/link/start  ----->  |                                 |
+ |   { name, model, firmware, caps }     |                                 |
+ | <----- 200 { deviceCode, userCode,    |                                 |
+ |        verifyUrl, expiresIn, interval}|                                 |
+ | shows "K7QM-4XPD" + QR of verifyUrl   |                                 |
+ |                                       | <---- GET /link-disc?code=...   | (opens from QR)
+ |                                       | <---- POST /api/discs/approve   | user taps Link
+ |                                       |        { userCode }             |
+ | POST /api/disc/v1/link/poll   ----->  |                                 |
+ |   { deviceCode }  (every interval s)  |                                 |
+ | <----- 200 { token, device, account } |                                 |
+```
+
+`POST /api/disc/v1/link/start` (NEW, public, rate-limited 10/min per IP)
+
+```json
+{
+  "name": "Snowsky Disc",
+  "model": "FiiO Snowsky Disc",
+  "firmware": "V2.57",
+  "client": "diskOS 1.2.2 / cadence 1",
+  "caps": { "formats": ["mp3","flac","m4a","ogg","opus"], "maxRate": 192000, "maxBits": 24,
+            "volumeMax": 120, "remote": true, "sync": true, "stream": true }
+}
+```
+
+200:
+
+```json
+{
+  "deviceCode": "Gx7...43 chars base64url...",
+  "userCode": "K7QM-4XPD",
+  "verifyUrl": "https://cadence.example/link-disc?code=K7QM4XPD",
+  "expiresIn": 600,
+  "interval": 5,
+  "now": 1796467200000
+}
+```
+
+- `userCode`: 8 characters from `BCDFGHJKLMNPQRSTVWXZ23456789` (no vowels, no 0/O/1/I), shown as
+  two groups of 4. About 40 bits; brute force is bounded by the approve rate limit.
+- `deviceCode`: 32 random bytes, the secret only the Disc knows. Kept in memory on the server like
+  the Android codes (a server restart cancels pending links; the Disc just starts again).
+- The Disc draws the QR (it already draws QR codes for Last.fm) and the code in large type.
+
+`POST /api/disc/v1/link/poll` (NEW, public) `{ "deviceCode": "..." }`
+
+| Answer | Meaning |
+|---|---|
+| 400 `{ code: "authorization_pending" }` | Not approved yet. Poll again after `interval`. |
+| 400 `{ code: "slow_down" }` | Polled too fast. Add 5 s to the interval. |
+| 400 `{ code: "expired_token" }` | 10 minutes passed. Start again. |
+| 400 `{ code: "access_denied" }` | The user tapped Cancel in the web. |
+| 200 | Linked, body below. The device code is now used up. |
+
+```json
+{
+  "token": "dk_q3V...",
+  "device": { "id": 7, "name": "Snowsky Disc" },
+  "account": { "name": "Beedy", "hash": "3f9a1c0e" },
+  "now": 1796467260000
+}
+```
+
+`account.hash` is the first 8 hex of SHA-256 of the account `sub` + server id: the Disc uses it to
+know whether a relink is the same account (section 9.6) without storing the email.
+
+Web side (NEW, cookie session):
+
+| Method, path | Body | Answer |
+|---|---|---|
+| `GET /link-disc?code=` | | The web page: shows the Disc's name, model and code, Link and Cancel (page route in the PWA) |
+| `POST /api/discs/approve` | `{ userCode, name? }` | `{ device }`; 404 `link_expired` for an unknown or expired code; rate limit 5/min per account |
+| `POST /api/discs/deny` | `{ userCode }` | `{ ok: true }` |
+
+### 4.3 Getting the server address onto the Disc
+
+Typing a URL on a 360 px round screen is the hard part, so two ways:
+
+1. **Type it** with the existing on-screen keyboard (`ui/kbinput.c`): `cadence.example` (https://
+   implied). The Disc calls `GET /api/disc/v1/hello` without a token; a 401 with
+   `{ code: "device_unlinked", server: "cadence" }` proves it is a Cadence server.
+2. **LAN setup page** (same pattern as Last.fm's `lastfm_setup_start`): the Disc runs a transient
+   page on its Wi-Fi address and shows its QR; the phone opens it and pastes the server address and,
+   optionally, a pinned SPKI hash or a CA in PEM. Single-use path token, closes after use or 5 min.
+
+### 4.4 Flow B (fallback): the web shows a PIN
+
+For a Disc whose screen flow is interrupted, or for scripting:
+
+- Web: `POST /api/discs/pin` (NEW) -> `{ pin: "482913", expires }`: 6 digits, 5 minutes, one per
+  account (a new one replaces the old).
+- Disc: `POST /api/disc/v1/link/pin` (NEW, public) `{ pin, name, model, firmware, client, caps }` ->
+  same 200 as `link/poll`. Rate limit: 5 tries per minute per IP and 30 per minute server-wide;
+  after 5 wrong PINs for an account's live PIN, that PIN is burned.
+
+### 4.5 Capabilities
+
+`caps` is sent at link time and refreshed on every `hello` (a diskOS update can change it):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `formats` | string[] | Containers the Disc accepts for sync and stream (`mp3`, `flac`, `m4a`, `ogg`, `opus`, `wav`) |
+| `maxRate`, `maxBits` | int | Highest PCM rate and depth to send untouched (above it the server resamples) |
+| `mono` | bool | false: the server always sends stereo (works around the mono slow-down bug) |
+| `volumeMax` | int | 120 for the Disc (`VOL_MAX` in `ui/ipc.h`) |
+| `remote`, `sync`, `stream` | bool | Features this build has |
+| `artSize` | int | 360 |
+
+### 4.6 Device token use, rotation, revocation
+
+- Every Disc request: `Authorization: Bearer dk_...`. Middleware `requireDisc` (NEW, copy of
+  `requireDevice`): checks hash or prev hash within its grace window, the account allowlist, sets
+  `req.user` and `req.disc`, updates `last_used` and `last_ip` at most once a minute.
+- **Rotation** `POST /api/disc/v1/token/rotate` (NEW) -> `{ token }`. The server keeps the old hash
+  valid for 10 minutes (`prev_valid_until`) so a lost answer does not strand the Disc. The Disc
+  writes the new token with write-tmp + fsync + rename before using it. Rotation is done by the Disc
+  every 30 days (on a `hello`), and the web can force it (`POST /api/discs/:id/rotate` makes the
+  next `hello` answer `rotate: true`).
+- **Revocation** from the web: `DELETE /api/discs/:id` (NEW). The next Disc request gets 401
+  `device_unlinked`; an open SSE stream of that device is closed at once.
+- **Unlink from the Disc**: `DELETE /api/disc/v1/self` (NEW) then the Disc deletes its token file.
+- Web list: `GET /api/discs` (NEW) -> `{ devices: [{ id, name, model, firmware, client, created,
+  lastUsed, online, sync: { state, have, bytes, total, updated } }] }`; `PATCH /api/discs/:id`
+  `{ name?, settings? }`.
+
+### 4.7 Hello
+
+`GET /api/disc/v1/hello` (NEW, bearer). Called on every Wi-Fi connect and when a Cadence screen
+opens.
+
+```json
+{
+  "api": 1,
+  "minClient": 1,
+  "now": 1796467300000,
+  "server": { "name": "Cadence", "revision": "a1b2c3d" },
+  "device": { "id": 7, "name": "Snowsky Disc" },
+  "account": { "name": "Beedy", "hash": "3f9a1c0e" },
+  "settings": { "sync": { "...": "see 7.2" }, "remote": { "...": "see 8.6" } },
+  "libraryCursor": "v1.48213",
+  "manifestEtag": "\"m-9c1e\"",
+  "rotate": false,
+  "discordLinked": true,
+  "limits": { "playsBatch": 100, "pageMax": 500 }
+}
+```
+
+The Disc compares `libraryCursor` and `manifestEtag` with its own to decide whether a library
+delta or a sync pass is needed, without downloading anything else.
+
+---
+
+## 5. Library
+
+### 5.1 Why a new endpoint
+
+Cadence merges the library in the browser (section 2.1). The Disc cannot do that work (five
+sources, dedupe, tag reading). So the server gets a **server-side merged catalog** (NEW) built from
+the same cached lists the web uses (`listSongs`, `cachedList` for Drive/Telegram/Nextcloud,
+Navidrome `allSongs`), deduped with the web's rule (same key, or same title + artist + length
+within 3 s), plus likes and playlists.
+
+Drive, Telegram and Nextcloud files carry poor tags in their listings (Drive: `"On Google Drive"`,
+length 0). The catalog fills real tags with a server-side **tag probe cache** (NEW): `ffprobe` on
+the first and last bytes through the existing stream functions, once per `(source, id, etag)`, two
+at a time, in the background. Until probed, a song is listed with what is known and
+`probed: false`; its later probe is a normal change in the delta feed.
+
+### 5.2 Change cursor
+
+NEW table per account: `disc_catalog(owner, kind, key, hash, seq, deleted, data)`. A rebuild
+(triggered when the Disc asks and the catalog is older than 60 s, or by the web's list refreshes)
+computes each item, compares its hash with the stored one and gives changed items the next `seq`.
+Items that disappeared become tombstones (`deleted = 1`, new `seq`), kept 90 days. The cursor is
+`v1.<seq>`. This needs no change to any existing write path.
+
+`GET /api/disc/v1/library/changes?cursor=v1.48000&limit=500` (NEW, NDJSON)
+
+- `cursor` empty: everything, from the start.
+- Lines are ordered by `seq`. The last line is always a `page` record.
+- 410 `cursor_expired` when the cursor is older than the oldest kept tombstone: start from empty and
+  replace the local catalog.
+
+```
+{"t":"song","seq":48001,"key":"added:Xk2mP0a9QeLw","title":"Kessoku","artist":"Kessoku Band","albumArtist":"Kessoku Band","album":"Kessoku Band","albumKey":"al:7d1f","track":3,"disc":1,"year":2022,"genre":"Rock","dur":233.4,"size":9338210,"fmt":"flac","rate":44100,"bits":16,"ch":2,"art":"h:9f2c41d0a7b6c3e1f0a9b8c7d6e5f4a3","liked":true,"added":1790000000000,"plays":12,"probed":true}
+{"t":"song","seq":48002,"key":"drive:1AbCdEfGhIjKlMnOpQrStUvWxYz012345","title":"Song","artist":"Artist","album":"","dur":0,"fmt":"mp3","art":null,"liked":false,"probed":false}
+{"t":"album","seq":48003,"key":"al:7d1f","name":"Kessoku Band","artist":"Kessoku Band","year":2022,"count":14,"art":"h:9f2c41d0a7b6c3e1f0a9b8c7d6e5f4a3"}
+{"t":"artist","seq":48004,"key":"ar:51c2","name":"Kessoku Band","count":14,"art":"h:9f2c41d0a7b6c3e1f0a9b8c7d6e5f4a3"}
+{"t":"playlist","seq":48005,"key":"pl:Qw3rTy","name":"Road","count":42,"updated":1796400000000,"art":"h:...","keep":true,"songs":["added:Xk2mP0a9QeLw","navidrome:4f2a"]}
+{"t":"likes","seq":48006,"songs":["added:Xk2mP0a9QeLw","navidrome:4f2a"]}
+{"t":"del","seq":48007,"kind":"song","key":"telegram:88123"}
+{"t":"page","cursor":"v1.48007","more":false,"total":3120,"now":1796467300000}
+```
+
+Field notes:
+
+| Field | Notes |
+|---|---|
+| `key` | Cadence's identity `"<source>:<id>"`, at most 300 bytes. The Disc's primary key for everything. |
+| `albumKey`, `ar:` keys | Stable short keys made by the server (hash of album artist + album, like `web/src/lib/homeData.ts` stable ids) |
+| `dur` | Seconds, 0 when unknown |
+| `size`, `fmt`, `rate`, `bits`, `ch` | Of the **source** file, when known. The Disc does not need them to play; they inform the sync size estimate. |
+| `art` | Opaque art reference for `GET /art/:ref` (section 5.3), or null |
+| `plays` | Count from `/api/history/summary`, used for the size-cap ranking and on-device sorting |
+| `playlist.songs` | Full ordered key list (2000 max). Sent again whole when the playlist changes. |
+| `likes` | The full liked key list, newest first, sent again whole on change (10000 max; about 300 KB at worst, one line; the 4096-byte line limit does not apply to this record type, which the Disc parses in chunks; alternative in Q9) |
+| `keep` | The playlist is marked "Keep on Disc" for this device |
+
+Songs from the `device` and `local` sources (kept in one browser) are never listed: the Disc can't
+play them.
+
+`limit`: 1..500, default 500. The Disc stores the catalog in `/tmp/sdcard/.diskos/cadence/catalog.db`
+(SQLite, rebuildable cache, on the card because `/usr/data` is small; free space there is
+unverified), committing after each page so an interrupted download resumes from the last committed
+cursor.
+
+### 5.3 Art
+
+`GET /api/disc/v1/art/:ref?s=360` (NEW, bearer)
+
+- `ref`: `h:<hash>` (a library picture, `songs/art.ts`), `nd:<coverId>` (Navidrome, proxied),
+  `c:<kind>:<key>:<changedAt>` (a chosen collection cover, `songs/collectionArt.ts`).
+- `s`: `360` (default) or `128`. Answer: **baseline JPEG** (ffmpeg `mjpeg` makes baseline),
+  quality `-q:v 4`, square-padded is not done (artdec stretches to square itself), at most `s` px a
+  side. `Cache-Control: private, max-age=31536000, immutable` for `h:` and `c:` refs.
+- EXTENDED: `THUMB_SIZES` in `server/src/songs/art.ts` gets `360` (today 128/256/512/768).
+- Why 360: diskOS makes a 360 px blurred backdrop and a 148 px cover (`ui/tools/diskos_artdec.c`);
+  360 covers both with no upscaling and stays around 30-60 KB.
+
+---
+
+## 6. Streaming
+
+### 6.1 How the Disc plays a streamed song
+
+Playing an HTTP URL directly through `mq_player` is **unverified** (section 2.2), so v1 is
+**file-backed**:
+
+1. The Disc picks a profile (6.2) and downloads the audio to
+   `/tmp/sdcard/.diskos/cadence/stream/<sha1(key+profile)>.<ext>.part` (the root `.diskos` directory
+   is never indexed by the scanner).
+2. When the whole file is in and its digest matches (6.4), it is renamed to drop `.part`.
+3. diskOS puts that path in the reserved list slot (`mdb_reserved_slot_set`, a bare-path row works
+   for a file not in `SONG`) and starts it with play-by-list. Seeking is then local and instant.
+4. A diskOS-side queue owner (like `ui/cast_queue.c` for Cast) moves to the next song when the player
+   reports the end of the current one.
+
+At 320 kbps a 4-minute song is about 9.6 MB. Over 2.4 GHz Wi-Fi at a realistic 5-15 Mbit/s that is
+5-15 s before the first song starts (estimate, unverified on the device). Prefetch (6.5) makes every
+following song start at once.
+
+**Experiment E1 (later, unverified): progressive play.** Start the player on the `.part` file once
+the download rate is at least 1.5x the bitrate and 20 s of audio is on disk. Risks: the player may
+read the file size at open (duration, seek bar), or reach the end of the partial file and treat it
+as the end of the song. Only adopt E1 after device tests prove neither happens. MP3 CBR is the best
+candidate because a frame stream has no index to read at the end of the file.
+
+### 6.2 Profiles
+
+The server decides the bytes; the Disc asks for a profile.
+
+| Profile | Use | Output |
+|---|---|---|
+| `stream` (default for streaming) | Over Wi-Fi | MP3 320 kbps CBR, stereo, 44.1/48 kHz (source rate kept when 44.1 or 48, else 44.1). Lossy sources at or under 192 kbps: `stream-same` (below). |
+| `stream-low` | Weak Wi-Fi (user setting or automatic after 2 slow downloads) | MP3 192 kbps CBR, stereo |
+| `sync` (default for sync) | Files kept on the card | **Passthrough** when the source is MP3, AAC in M4A, Ogg Vorbis, Opus or FLAC, stereo, rate <= `caps.maxRate`, bits <= `caps.maxBits`: only the tags and cover are rewritten (remux with `-c:a copy`). Lossless sources the Disc should not get as is (ALAC, WAV, AIFF, APE, WavPack, FLAC above the caps, any mono lossless) -> **FLAC** 16 or 24 bit, stereo, resampled down to `maxRate` when above. Other lossy sources (WMA, mono MP3/AAC/Opus) -> MP3 320 CBR stereo. |
+| `original` | Debugging, or a user who wants the exact source bytes | The source file as is (no tag rewrite). Mono files and odd formats may misplay on the Disc. |
+
+Why MP3 for streaming: the cheapest decode on the MIPS CPU (unverified measurement, but MP3 decode
+cost is well below AAC/Opus on comparable CPUs), CBR makes byte offsets proportional to time, and
+every player decodes it. Why passthrough for sync: no generation loss, and Opus downloads from
+YouTube (Cadence's default download format, `docs/downloads.md`) stay small. Why always stereo: the
+mono slow-down bug (`README.md`, `docs/TOUR.md`).
+
+Opus on the Disc: indexed with tags (`ui/scanner.c`) and decoded by libavcodec; covers must come
+from a sibling `cover.jpg` because artdec does not read Ogg embedded pictures. If Opus playback
+turns out unreliable on a firmware, the Disc drops `opus` from `caps.formats` and the server
+transcodes it to MP3 320 on the next sync.
+
+### 6.3 Audio endpoint
+
+`GET /api/disc/v1/songs/:key/audio?profile=stream` (NEW, bearer). `:key` is URL-encoded
+(`added%3AXk2mP0a9QeLw`). `HEAD` is the same without the body.
+
+Server behaviour:
+
+- `original`: dispatch through `streamShared()` (`routes/shared.ts`), Range passed through. REUSED
+  logic, new route.
+- Any other profile: the server makes the output once into a **transcode cache** (NEW,
+  `DATA_DIR/disc-cache/<sha1(key, profile, sourceEtag, tagsHash, artHash)>.<ext>`, LRU, default cap
+  20 GB, `DISC_CACHE_GB`), with ffmpeg reading the source through the same stream functions. Two
+  transcodes at a time (like `songs/art.ts` limits thumbnails), more queued.
+- While the cache file is being made, a request **without** Range gets `200` with
+  `Transfer-Encoding: chunked` and the bytes as ffmpeg writes them (`X-Cadence-Live: 1`, no
+  Content-Length, no digest). A request **with** Range during that time gets
+  `503 { code: "transcoding" }` + `Retry-After: 2`.
+- Once cached: `200` or `206`, `Accept-Ranges: bytes`, exact `Content-Length`, `ETag` (strong, the
+  cache file name), `Repr-Digest: sha-256=:<base64>:` (RFC 9530; computed once when the file is
+  made), `Content-Type` (`audio/mpeg`, `audio/flac`, `audio/mp4`, `audio/ogg`).
+- `X-Cadence-Rev: <rev>` on every answer: the item revision used by the sync manifest (7.3).
+
+Answers: 200, 206, 304 (If-None-Match), 404 `song_gone`, 416, 502 `source_error`, 503 `transcoding`.
+
+### 6.4 Integrity
+
+- Live (chunked) downloads have no digest: the Disc keeps them for **this play only** (stream cache)
+  and never moves them into the synced library.
+- Cached downloads: the Disc hashes the bytes with SHA-256 **while writing** them (no second read of
+  the card) and compares with `Repr-Digest`. On a resumed download it hashes the existing `.part`
+  first (one read) and continues. A mismatch deletes the `.part` and retries once from 0.
+
+### 6.5 Prefetch
+
+- When a song starts, the Disc sends `POST /api/disc/v1/songs/prepare` (NEW) with the next 3 keys:
+
+  ```json
+  { "keys": ["drive:1AbC...", "added:Xk2m...", "navidrome:4f2a"], "profile": "stream" }
+  ```
+
+  -> `202 { "queued": 3 }`. The server warms its transcode cache and, for Drive and Telegram, the
+  in-memory read-ahead (EXTENDED: reuses `readerFor` from `routes/ahead.ts`).
+- The Disc then downloads the **next** song in full in the background (two when charging), so a
+  skip is instant. Stream cache cap: 300 MB by default, LRU, never more than 10% of the card's free
+  space; the current and next songs are never evicted.
+
+---
+
+## 7. Sync to the card
+
+### 7.1 Where files go
+
+```
+/tmp/sdcard/Cadence/
+  <Album Artist>/<Album>/<dd> <Title>.<ext>       one song (dd = track, 2 digits; "1-03" with discs)
+  <Album Artist>/<Album>/cover.jpg                360 px baseline JPEG, for Opus/Ogg and the album wall
+  _Singles/<Artist> - <Title>.<ext>               songs with no album
+  Playlists/<Name>.m3u8                           synced playlists, relative paths (7.7)
+  .cadence/index.tsv                              what Cadence wrote here (7.5); dot dir: not indexed
+/tmp/sdcard/.diskos/cadence/
+  incoming/<id>.part                              downloads in progress (same filesystem: rename is atomic)
+  stream/                                         stream cache (6.1)
+  catalog.db                                      library cache (5.2)
+```
+
+Only `/tmp/sdcard/Cadence/` and `/tmp/sdcard/.diskos/cadence/` are ever written or deleted by sync.
+The user's own music elsewhere on the card is never touched.
+
+**Path rules** (the server computes `path`; the Disc re-checks and refuses anything that breaks
+them):
+
+| Rule | Value |
+|---|---|
+| Forbidden characters (FAT32/exFAT) | `< > : " / \ | ? *` and U+0000..U+001F, replaced by `_` |
+| Trailing dots and spaces | Removed from each component |
+| Reserved names | `CON PRN AUX NUL COM1..COM9 LPT1..LPT9` (any case, any extension) get a `_` suffix |
+| Component length | At most 80 bytes of UTF-8, cut at a character boundary, before the extension |
+| Whole path | At most 240 bytes under `/tmp/sdcard/` (well under `TRACK_PATH_MAX` 1024 and FAT's 255 UTF-16 units per name) |
+| Unicode | NFC normalized |
+| Collisions | Case-insensitive compare (FAT is case-insensitive); the later song gets ` [<6 chars of its key hash>]` before the extension |
+| Safety | Relative, no `..`, no leading `/`, must start with `Cadence/`; the Disc rejects the whole manifest entry otherwise |
+| Size | A single file over 4 GiB - 1 is refused (FAT32 limit); the server transcodes such a file to FLAC 16/44.1 or skips it with `reason: "too_big"` |
+
+### 7.2 Sync settings (per device, stored on the server)
+
+Stored in `disc_devices.settings`, edited from the web (Settings > Discs) or from the Disc.
+
+```json
+{
+  "sync": {
+    "liked": true,
+    "playlists": ["pl:Qw3rTy", "smart:Zx81"],
+    "everything": false,
+    "picks": ["added:Xk2mP0a9QeLw", "al:7d1f"],
+    "capBytes": 64000000000,
+    "keepFreeBytes": 1000000000,
+    "profile": "sync",
+    "wifiOnly": true,
+    "chargingOnly": false
+  }
+}
+```
+
+The owner's three modes are presets over these fields:
+
+| Mode | Fields |
+|---|---|
+| (a) Liked + Keep on Disc playlists | `liked: true`, `playlists: [...]`, `everything: false` |
+| (b) Whole library with a cap | `everything: true`, `capBytes: N` |
+| (c) Picked by hand | `liked: false`, `playlists: []`, `everything: false`, `picks: [...]` (songs, albums `al:`, artists `ar:`) |
+
+Picks also add to (a) and (b), so "my liked songs plus these two albums" works.
+
+Endpoints (NEW, bearer):
+
+| Method, path | Body / answer |
+|---|---|
+| `GET /api/disc/v1/sync/settings` | `{ sync }` |
+| `PUT /api/disc/v1/sync/settings` | `{ sync }` -> `{ sync, manifestEtag }` |
+| `POST /api/disc/v1/sync/picks` | `{ add: [keys], remove: [keys] }` -> `{ picks, manifestEtag }` (lets the Disc's own browse screen mark songs) |
+
+Web (NEW, cookie): `PATCH /api/discs/:id { settings }`, and a "Keep on Disc" toggle on playlist,
+album and song menus, which edit the same fields.
+
+Smart playlists: their songs are worked out in the browser today (`server/src/smart/rules.ts`). To
+keep one on the Disc the server must evaluate its rules (NEW: port `web/src/lib/smartRules.ts` to the
+server, or have the web upload the resolved key list when the toggle is set and on each change).
+See Q4.
+
+### 7.3 Manifest
+
+`GET /api/disc/v1/sync/manifest` (NEW, bearer, NDJSON, `ETag`, honours `If-None-Match` -> 304).
+
+Query: `free=<bytes>` (free space the Disc sees on the card now), `have=<bytes>` (size of what it
+already holds under `Cadence/`). The server uses them for the cap.
+
+```
+{"t":"head","etag":"\"m-9c1e\"","profile":"sync","count":812,"bytes":7811230000,"capBytes":64000000000,"skipped":0,"now":1796467300000}
+{"t":"file","key":"added:Xk2mP0a9QeLw","rev":"r-5e1d0a","path":"Cadence/Kessoku Band/Kessoku Band/03 Kessoku.flac","fmt":"flac","size":9338210,"sizeExact":true,"sha256":"b1946ac92492d2347c6235b4d2611184...","fp":"4c9e...","dur":233.4,"cover":"Cadence/Kessoku Band/Kessoku Band/cover.jpg","why":["liked","pl:Qw3rTy"]}
+{"t":"file","key":"drive:1AbC...","rev":"r-77aa01","path":"Cadence/_Singles/Artist - Song.mp3","fmt":"mp3","size":9600000,"sizeExact":false,"sha256":null,"fp":null,"dur":240.0,"cover":null,"why":["pick"]}
+{"t":"cover","path":"Cadence/Kessoku Band/Kessoku Band/cover.jpg","art":"h:9f2c41d0...","size":41230,"sha256":"..."}
+{"t":"playlist","key":"pl:Qw3rTy","name":"Road","path":"Cadence/Playlists/Road.m3u8","songs":["added:Xk2mP0a9QeLw","drive:1AbC..."]}
+{"t":"skip","key":"telegram:88123","reason":"cap"}
+{"t":"end","count":812}
+```
+
+| Field | Notes |
+|---|---|
+| `rev` | Revision of what this file should contain: hash of (source etag or size+mtime, profile, the tags written, cover hash). **The Disc re-downloads a file only when `rev` changes**, never because a SHA-256 changed: a transcode made again after a cache eviction may differ in bytes but not in content. |
+| `size`, `sizeExact` | Exact when the output is cached or a passthrough of known size; else an estimate (`dur` x bitrate, or 8 MB when unknown, as the web does) |
+| `sha256` | SHA-256 of the output when cached, else null. The download's `Repr-Digest` is the authority. |
+| `fp` | Cadence's cheap fingerprint (`songs/store.ts` `hashFile`: size + first MiB + last MiB) of the output, when cached. Used by the Disc's periodic audit (7.6), 2 MiB read per file instead of the whole file. |
+| `why` | Which rule put it there; shown in the Disc's sync screen and in the web |
+| `skip.reason` | `cap`, `too_big`, `no_source` (source disconnected), `format` |
+| `end` | Present only when the whole manifest was sent. A manifest without `end` is incomplete: **the Disc deletes nothing** based on it. |
+
+**Cap ranking** (mode b, or any mode over the cap): liked songs first, then songs of kept playlists
+in playlist order, then picks, then the rest by plays (from the history summary) then by date added,
+until `min(capBytes, have + free - keepFreeBytes)` is reached. Everything past the line is a `skip`
+with `reason: "cap"`. A ranking change that would swap many files is damped: a file already on the
+Disc stays while it is within 105% of the cap line (hysteresis), so the card does not churn.
+
+Tags the server writes into each synced file: title, artist, album artist, album, track/total,
+disc/total, year, genre, plus `CADENCE_KEY=<key>` and `CADENCE_REV=<rev>` (Vorbis comment, ID3v2
+`TXXX`, MP4 freeform `----:cadence:key`). The embedded cover is the 360 px baseline JPEG (not for
+Ogg/Opus; those rely on `cover.jpg`).
+
+`POST /api/disc/v1/sync/report` (NEW): after each pass the Disc sends
+`{ state: "done"|"partial"|"failed", have: 805, bytes: 7790000000, failed: [{ key, code }], free }`;
+the web's Discs card shows it ("805 of 812 on the Disc, 7 failed").
+
+### 7.4 The sync pass (Disc side)
+
+```
+start conditions OK?  (7.8)
+  -> GET hello; GET manifest (If-None-Match); stream it into a temp table
+  -> diff against index.tsv:
+       add      = manifest files not on the card, or with a different rev
+       remove   = index entries whose key is no longer in a COMPLETE manifest
+       keep     = same key, same rev, file present with the indexed size
+  -> free space check: sum(size of add) - sum(size of remove) <= free - keepFreeBytes,
+     else trim "add" from the end of the manifest order (it is ranked)
+  -> removals first (frees space), then downloads in manifest order, one at a time
+  -> covers and playlists
+  -> if anything was added or removed: one library rescan, then playlists into song.db (7.7)
+  -> POST sync/report
+```
+
+Download of one file:
+
+1. `HEAD .../audio?profile=sync`: get `Content-Length`, `ETag`, `Repr-Digest`, `X-Cadence-Rev`. A
+   503 `transcoding` means come back to this file later in the pass (the server has queued it).
+2. `GET` with `Range: bytes=<part size>-` and `If-Range: <ETag>` into
+   `/tmp/sdcard/.diskos/cadence/incoming/<sha1(key)>.part`. A 200 instead of 206 (the ETag changed)
+   truncates the part first. Hash while writing.
+3. Verify size and SHA-256. `fsync` the file.
+4. `rename()` to the final path (same filesystem), make parent directories first. If a file not in
+   `index.tsv` already sits at that path (the user put it there), do not overwrite: use the
+   collision suffix and report `code: "path_taken"`.
+5. Append the entry to `index.tsv` (7.5) and `fsync`.
+
+One download at a time: the card and the CPU are slow, and SD writes compete with playback reads.
+Throttle to 2 MB/s while music is playing (unverified that this is needed; measure).
+
+### 7.5 What the Disc keeps: `Cadence/.cadence/index.tsv`
+
+One line per file Cadence wrote, tab-separated, on the card next to the files (so the card can be
+moved between Discs, or browsed on a computer, and the mapping goes with it):
+
+```
+# cadence-index 1	server=cadence.example	account=3f9a1c0e
+added:Xk2mP0a9QeLw	r-5e1d0a	Cadence/Kessoku Band/Kessoku Band/03 Kessoku.flac	9338210	4c9e...	1796467300
+```
+
+Fields: key, rev, path, size, fp, unix time written. Rewritten with tmp + fsync + rename. If the
+file is lost, the Disc rebuilds it by reading `CADENCE_KEY`/`CADENCE_REV` from the tags of files
+under `Cadence/` (slow, done once). Files under `Cadence/` without a Cadence tag are the user's and
+are never deleted.
+
+If the header's `account` differs from the linked account's hash, the Disc does not delete anything
+and asks: "This card has music from another Cadence account. Replace it / Keep it / Cancel".
+
+### 7.6 Deletion and audit rules
+
+- Delete only files listed in `index.tsv`, only after a manifest that ended with `end`, and only when
+  the file's size still matches the index (a file the user replaced is left alone and removed from
+  the index).
+- Never delete when the manifest failed, was partial, or the server reported a source error for the
+  account (`head.skipped` with `no_source` for a whole source means "that source is disconnected",
+  not "the user removed those songs": the server sends those files as `keep` lines instead,
+  `{"t":"keep","key":...}`, so a Drive outage never empties the card).
+- Audit (weekly, while charging): for each indexed file check existence and size; check `fp` for 50
+  random files per run. A mismatch queues a re-download.
+
+### 7.7 Playlists on the Disc
+
+diskOS playlists live in song.db (`PLAYLIST_INFO`, `CUSTOM_PLAYLIST`), keyed by path, and survive
+rescans (`ui/scanner.c` header). After the rescan, the Disc:
+
+1. For each manifest `playlist` record: find the diskOS playlist it made before (map kept in
+   `/usr/data/cadence/playlists.tsv`: Cadence key -> diskOS PID), or create one named after it
+   (`mdb_playlist_create`). Name clash with a user playlist: add " (Cadence)".
+2. Rebuild its members in order with `mdb_playlist_add_song` from the synced paths (songs not on the
+   card are left out).
+3. Delete diskOS playlists whose Cadence playlist left the manifest (only those in the map).
+4. Also write `Cadence/Playlists/<Name>.m3u8` with relative paths (`../Artist/Album/03 Title.flac`),
+   so the card carries its playlists to a computer or another player. The Disc's own "Import
+   playlists" skips names that already exist, so it will not duplicate them.
+
+Liked songs on the Disc: Cadence likes are a playlist named "Liked songs (Cadence)" built the same
+way. Mapping Cadence likes onto diskOS Favourites (`MY_LOVE`) both ways is a later option (Q5).
+
+### 7.8 When sync runs
+
+| Condition | Rule |
+|---|---|
+| Wi-Fi | Connected (and `wifiOnly`; the Disc has no other network anyway) |
+| Card | Mounted at `/tmp/sdcard` and not exported over USB Storage; not during a scan (`scanner_active()`) |
+| Battery | Charging (`aa1f` = 1), or battery >= 40% and the pass needs < 500 MB. Stop at 20%. `chargingOnly` makes charging mandatory. |
+| Triggers | Wi-Fi connect; the user opens Cadence > Sync; a `sync` event on the live stream (8.3); every 6 h while charging with Wi-Fi on |
+| Playback | Allowed while playing (throttled, 7.4). The rescan waits until playback is paused or the screen is off, because a full rescan rebuilds `SONG` (impact on the playing queue unverified). |
+| Screen off | Allowed while charging; otherwise the pass finishes the current file and stops (no wake locks on battery) |
+
+---
+
+## 8. Remote control
+
+### 8.1 Choice: SSE, reusing the live hub
+
+Cadence already has a live channel built on **Server-Sent Events** (`routes/live.ts`, `live/hub.ts`),
+with a 25 s ping, a server clock on every event, and the Devices dialog in the web. No WebSocket
+library is in the server. For the Disc, SSE is also the better fit:
+
+| | SSE (chosen) | WebSocket | Long-poll |
+|---|---|---|---|
+| Disc code | A line parser on the TLS stream; no framing, no masking | Handshake, framing, masking, ping/pong | Simple, but a new request per event |
+| Flaky Wi-Fi | Reconnect = a new GET; state is re-sent on connect (already the hub's model) | Same, plus close codes | Many TLS handshakes (each costly on MIPS) |
+| Server | Reuses hub, devices, ping | New dependency and code | New code |
+| Disc -> server | Plain POSTs (rare: state every 15 s at most) | Same socket | POSTs |
+
+The Disc becomes a hub `Tab` with `kind: "disc"`, so every open web tab sees it in the Devices
+dialog with no change to the hub's model. EXTENDED: `Tab.kind` gains `"disc"` (`live/hub.ts`), and
+the web's Devices dialog and RemoteBar learn the extra commands (8.3).
+
+### 8.2 Stream
+
+`GET /api/disc/v1/live` (NEW route, bearer; it calls the same `connect()`/`disconnect()` as
+`/api/live/stream`). The tab id is `disc-<deviceId>`, the name is the device name.
+
+Events (SSE `event:` + `data:` JSON; every `data` has `now`, as in `routes/live.ts`):
+
+| Event | Data | Notes |
+|---|---|---|
+| `hello` | `{ now, tab, devices, together }` | REUSED shape |
+| `devices` | `{ now, devices }` | REUSED; the Disc may ignore it |
+| `command` | `{ now, id, kind, ..., by }` | See 8.3. `id` is a NEW field so the Disc can ack. |
+| `sync` | `{ now, manifestEtag }` | NEW: settings changed, run a sync pass when the rules of 7.8 allow |
+| `library` | `{ now, cursor }` | NEW: library changed; fetch the delta when a Cadence screen is open |
+| `unlinked` | `{ now }` | NEW: sent just before the server closes the stream on revocation |
+
+Comment pings (`: ping`) every 25 s (REUSED). The Disc treats 60 s without any byte as a dead stream.
+
+### 8.3 Commands (Cadence -> Disc)
+
+The web sends them through NEW `POST /api/live/command { to, kind, ...args }` (cookie session; `to`
+is the tab id), which checks the target exists and forwards `command` to it with a fresh `id`. The
+existing `POST /api/live/send` ("Play on <device>") keeps working: it sends `{ kind: "play", state }`.
+
+| `kind` | Args | Disc action |
+|---|---|---|
+| `pause` | | Pause (REUSED kind) |
+| `resume` | | Play if paused |
+| `toggle` | | `0201` play/pause |
+| `next`, `prev` | | The frames diskOS already sends for its Next/Previous controls; in a streamed queue, the queue owner moves |
+| `seek` | `{ position: 81.5 }` seconds | `0103` with ms |
+| `volume` | `{ level: 64 }` 0..`volumeMax`, or `{ step: +4 }` | `0715`; clamped to `remote.volumeMax` (8.6) |
+| `play` | `{ state: PlayState }` | REUSED shape from `live/devices.ts`: `queue` (100 max), `index`, `position`, `playing`. Each song is played from the card when synced (index lookup by key), else streamed (section 6). Songs from the `device` source are skipped, as in the web. |
+| `playSong` | `{ key, position? }` | Shortcut for a one-song queue |
+| `playList` | `{ list: "pl:Qw3rTy" or "al:7d1f" or "liked", index?, shuffle? }` | If synced, play the diskOS playlist (`mdb_reserved_slot_set_playlist`), else stream the list |
+| `queue` | `{ keys: [...], mode: "next" or "end" }` | Append to the Disc's Cadence queue (streamed queue only in v1; local-library queue editing is unverified) |
+| `mode` | `{ mode: 0..4 }` | `0102` play mode |
+
+Ack (NEW): `POST /api/disc/v1/ack { id, ok, code? }` -> 204. `code` on failure: `not_found`
+(song neither synced nor streamable), `offline_source`, `busy` (a mode like USB DAC or Bluetooth
+sink is active), `remote_off`. The server forwards it to the web tab that sent the command as an
+`ack` event (NEW), so the web can say "The Disc couldn't play that".
+
+### 8.4 State (Disc -> Cadence)
+
+`POST /api/disc/v1/state` (NEW route over REUSED `report()` in `live/devices.ts`) -> 204.
+
+```json
+{
+  "state": {
+    "queue": [
+      { "id": "Xk2mP0a9QeLw", "source": "added", "title": "Kessoku", "artist": "Kessoku Band",
+        "album": "Kessoku Band", "duration": 233.4, "art": "/api/songs/art/9f2c41d0..." },
+      { "id": "disc-7:a91f2c", "source": "device", "deviceId": "disc-7", "deviceName": "Snowsky Disc",
+        "title": "My own rip", "artist": "Someone", "album": "Demos", "duration": 201.0,
+        "coverHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+    ],
+    "index": 0,
+    "position": 81.5,
+    "playing": true,
+    "rate": 1
+  },
+  "disc": {
+    "volume": 64,
+    "battery": 78,
+    "charging": false,
+    "output": "headphones",
+    "storage": { "free": 21474836480, "total": 63864569856, "cadence": 7790000000 },
+    "sync": { "state": "idle", "have": 805, "total": 812 }
+  }
+}
+```
+
+- `state` is exactly the hub's `PlayState` (`live/devices.ts` `cleanState`): queue items need `id`
+  and `source`. Songs that come from Cadence use their own key split back into source and id. The
+  Disc's own files (not from Cadence) are sent as `source: "device"` with `deviceId`, which the web
+  already treats as "only on that device" (`docs/devices.md`).
+- `disc` is NEW and optional; the server keeps the latest per tab in memory and adds it to the
+  `devices` event for the web's Disc panel (battery, volume, storage).
+- When: on every change (song, play/pause, seek, volume), debounced 500 ms, and every 15 s while
+  playing (the web does 5 s; the server carries the position forward with `positionNow()`).
+  `state: null` when nothing plays.
+- A 409 `live_closed` means the SSE stream is not connected: reconnect first.
+- The answer is `204`, or `200 { "coverMissing": "<hash>" }` when the Discord presence (8.7) needs a
+  cover the server does not hold.
+- `state.position` with the server's `at` is what drives seek and progress everywhere (the web's
+  device list and the Discord bar), so a seek on the Disc is reported at once (debounce skipped).
+
+### 8.5 When the channel is open
+
+- Opened when Wi-Fi is up **and** remote control is on **and** one of: a Cadence screen is open, the
+  Disc is playing anything, or it is charging.
+- Closed after 10 minutes paused with the screen off on battery (the radio can then sleep). The Disc
+  then disappears from the web's device list, which is honest: it cannot be reached.
+- Reconnect: backoff from 1 s doubling to 60 s with jitter while in use; on reconnect the Disc posts
+  its state again (the hub forgets on restart, `docs/devices.md`).
+
+### 8.6 Remote settings and safety
+
+```json
+{ "remote": { "enabled": true, "volumeMax": 90, "allowPlay": true } }
+```
+
+- `enabled` false: the Disc does not open the stream; commands get `remote_off`.
+- `volumeMax`: hearing safety for a device usually on headphones. A remote `volume` above it is
+  clamped; a `step` is limited to +8 per command. Default 90 of 120 (unverified as a sensible level;
+  Q8).
+- Only tabs of the **same account** can command the Disc (the hub is per account by design).
+- Listen together: the Disc does not join sessions in v1; `play` commands that carry a `together`
+  song are refused with `code: "together"`.
+
+### 8.7 Discord Rich Presence
+
+The Disc never talks to Discord. It is one more input to the presence Cadence already sets through
+Discord headless sessions (`server/src/sources/discord.ts`). **No separate channel**: the presence is
+derived on the server from the same `POST /api/disc/v1/state` reports (8.4) and the same live
+stream's lifetime (8.2).
+
+**What the Disc sends** (all inside the normal state report):
+
+| Song | Fields used for the presence |
+|---|---|
+| From Cadence (synced or streamed) | The queue item's `id` + `source` (its Cadence key) and `art` (the Cadence art path, e.g. `/api/songs/art/<hash>` or `/api/navidrome/cover/<id>`, taken from the catalog). The server signs the cover itself with the existing `coverFor()` (`routes/discord.ts`). |
+| The user's own file on the card | `source: "device"`, `title`, `artist`, `album`, `duration`, and `coverHash`: the SHA-256 (hex) of a cover image the Disc can upload |
+| Both | `index`, `position`, `playing`, reported on play, pause, resume, seek and song change (8.4) |
+
+**Cover upload for the Disc's own files** (NEW route over the REUSED `putCover()` in
+`sources/presenceArt.ts`): `POST /api/disc/v1/cover` with the raw image (`Content-Type: image/jpeg`,
+256 KB max) -> `{ "hash": "<sha256 hex>" }`. The Disc uploads a cover once per hash: when the state
+answer says `coverMissing` (the server keeps uploads in memory for a day and forgets them on a
+restart), it uploads and reports again. The image is the embedded JPEG or the folder's `cover.jpg`
+bytes as they are when they are a JPEG of at most 256 KB; otherwise no cover is sent (the presence
+then shows Cadence's logo). diskOS's artdec makes BMPs only, so re-encoding a large cover to JPEG on
+the Disc is out of scope for v1 (Q15). The Disc remembers uploaded hashes for the day in memory.
+
+**What Cadence does** (NEW: a server-side presence driver for Disc tabs, the logic that lives in
+`web/src/lib/discord.ts` for browsers, moved next to `live/devices.ts`):
+
+| Event | Presence |
+|---|---|
+| A state report with a song and `playing: true` | `discordSetPresence(owner, { title, artist, album, duration, position, paused: false }, { cover, logo })`: "Listening to _artist_", title, album on hover, cover, progress bar. Same texts and cover rules as the web (`coverFor()`, `/pub/art` links) |
+| Seek or song change | Sent again at once with the new position (the server already skips identical updates) |
+| `playing: false` | Sent with `paused: true` (bar stops, badge says Paused); a grace timer starts |
+| Pause longer than the grace | Cleared (`discordSetPresence(owner, null)`). Grace: the owner asked for 30 s, matching `docs/discord.md`; note that the web code uses 3 minutes today (2.1). The Disc driver uses one shared constant with the web so both behave the same (Q16) |
+| Playing for 5 minutes with no change | Refreshed (headless sessions last about 20 minutes), like the web's heartbeat |
+| `state: null`, the live stream closes, or the Disc goes offline | Cleared after the same grace (a short Wi-Fi drop does not flicker the presence) |
+| "Show on Discord" off for this Disc | Never set; cleared at once if this Disc had set it |
+| Account not linked to Discord, or Cadence not on public https | Nothing, or text only, exactly as for the web |
+
+**Setting**: "Show on Discord", per Disc, mirroring the web's per-browser switch. Stored on the
+server in the device's settings (the Disc has no account-wide Discord state of its own), shown in
+the Disc's Cadence settings screen and in the web's Discs card:
+
+```json
+{ "discord": { "show": true } }
+```
+
+`hello` (4.7) also returns `discordLinked: true|false` so the Disc can grey the switch out with
+"Link Discord in Cadence first". Default: off until the user turns it on (like a new browser).
+
+**Offline**: no live channel means no presence; the Disc does not queue presence updates (they are
+only meaningful live). Plays still go to the offline queue (section 9).
+
+**Several devices playing**: the presence is one per account. The last device whose report changed
+wins (a web tab and the Disc playing at once overwrite each other, as two web tabs do today). A
+clear from the Disc only clears when the Disc was the last to set it (NEW: remember the owner tab of
+the current presence).
+
+---
+
+## 9. Play reporting
+
+### 9.1 What counts
+
+Same rule on both sides: a song longer than 30 s heard for half its length or 4 minutes
+(`server/src/history/rule.ts`, and diskOS's Last.fm rule in `ui/lastfm.c`). The Disc still reports
+every start (Cadence's Home counts starts); the server computes `counted`.
+
+`listened` grows only while the position moves forward during playback; a seek adds nothing (same
+as `web/src/lib/history.ts`).
+
+### 9.2 Endpoint
+
+`POST /api/disc/v1/plays` (NEW route; same logic as `POST /api/android/app/plays`, which calls
+`savePlays(sub, takeBatch(req, 'android'))`). EXTENDED: `DEVICES` in `history/plays.ts` gains
+`"disc"`, and `docs/history.md`'s device list with it.
+
+```json
+{
+  "plays": [
+    {
+      "id": "dk7-4b1e9a-000123",
+      "at": 1796460000000,
+      "kind": "track",
+      "key": "added:Xk2mP0a9QeLw",
+      "track": { "id": "Xk2mP0a9QeLw", "source": "added", "title": "Kessoku",
+                 "artist": "Kessoku Band", "album": "Kessoku Band", "duration": 233.4,
+                 "art": "/api/songs/art/9f2c41d0a7b6c3e1f0a9b8c7d6e5f4a3" },
+      "listened": 228.7,
+      "length": 233.4,
+      "end": "finished",
+      "via": "card",
+      "clock": "server"
+    }
+  ]
+}
+```
+
+| Field | Status | Notes |
+|---|---|---|
+| `id` | REUSED rule | `^[\w.:-]{6,80}$`. Disc format: `dk<deviceId>-<6 hex random per boot>-<6 digit counter>`, made at play start and stored with the play, so a resend is the same play |
+| `at` | REUSED | Server-time ms of the start, corrected per 3.5 |
+| `key`, `track` | REUSED | Cadence key and track record from the catalog. Unknown to Cadence (the user's own files): `source: "local"`, key `local:<artist>|<album>|<title>` normalized like `stableKey` in `web/src/lib/homeData.ts` (Q3) |
+| `listened`, `length` | REUSED | **Seconds** (decimals allowed). The Disc measures in ms and divides. |
+| `end` | NEW, optional | `finished`, `skipped` (next/prev before the end), `stopped` (paused and abandoned, or power off). Ignored by today's server; stored when the column exists |
+| `via` | NEW, optional | `card` (synced or the user's own file) or `stream` |
+| `clock` | NEW, optional | `server`, `device`, `estimated` (3.5) |
+
+Answer `200 { "saved": 98, "now": 1796467300000 }`. Bad plays inside a batch are skipped by the
+server, not refused (`cleanPlay`), so a 200 means the whole batch is done. Batch size: **100 at
+most** (the server takes 500, but the kit's ~100 kB JSON body cap is the real limit with track
+records).
+
+### 9.3 Detecting plays on the Disc
+
+The play tracker follows the same player state the Last.fm watcher follows (`lastfm_watch_view` in
+`ui/lastfm.c`): track identity by path (`track_state_t.path`), play state, position.
+
+Mapping a path to a Cadence key:
+
+| Path | Key |
+|---|---|
+| Under `/tmp/sdcard/Cadence/` | Look up `index.tsv` (kept in memory as a hash map path -> key) |
+| Under `/tmp/sdcard/.diskos/cadence/stream/` | The stream cache's own map (file name is a hash of key + profile) |
+| Anything else | The user's own file: `local:` key from the song.db tags, if Q3 says yes; else not reported |
+
+A play opens when a new track starts (or the same one again with repeat one), and closes on track
+change, stop, a pause longer than 30 minutes, or shutdown. While open it is checkpointed every 30 s
+to `/usr/data/cadence/open_play.json` so a crash or a battery cut loses at most 30 s of listening.
+
+### 9.4 Offline queue
+
+File: `/usr/data/cadence/plays.jsonl` (append-only JSON Lines, one closed play per line, in the
+request shape above plus `boot` and `mono` for clock correction).
+
+Why `/usr/data` and not the card: the card can be unmounted (USB Storage mode, removal) while plays
+happen, and the Last.fm queue already lives there (`ui/lastfm.c`). The file is small: about 400
+bytes a play, capped at 5000 plays (2 MB); past the cap the oldest are dropped and a counter says how
+many. (If `/usr/data` space proves too tight, move it to `/tmp/sdcard/.diskos/cadence/` with the
+same format; open question Q6.)
+
+Rules:
+
+- Append with `O_APPEND` and `fsync` after each line. A torn last line (power cut) is detected on
+  read (no closing brace) and dropped.
+- Upload: when Wi-Fi is up and the token valid, read up to 100 lines, POST, and on 200 remove them
+  (rewrite the rest to `plays.jsonl.tmp`, `fsync`, rename, `fsync` the directory, the exact pattern of
+  `lfm_queue_pop`).
+- Dedupe: ids are stable, and the server keeps the max of `listened`/`length` per id. Sending the
+  same play twice is harmless, so a crash between POST and rewrite only causes a resend.
+- Retry: 401 -> stop (9.6). 413 -> halve the batch. 429/5xx/network -> backoff (3.4). 400 for the
+  whole batch -> drop the oldest line only and retry (proven-bad record, like Last.fm's rule).
+- A play that is still open is sent once it counts (so the web's Home sees it soon) and again when
+  it closes; both have the same id.
+
+### 9.5 Clock correction at upload
+
+Before a batch goes, each line whose `clock` is not `server` is corrected if its `boot` matches a
+boot with a measured offset (the current one, or an earlier one whose offset was saved in
+`/usr/data/cadence/clock.json`). Otherwise it goes as `device` or `estimated` (3.5).
+
+### 9.6 Account changes
+
+- 401 `device_unlinked`: uploads stop, the queue is kept.
+- Relinked to the **same** account (`account.hash` equal): the queue is sent.
+- Linked to a **different** account: the queue is deleted after the user confirms ("Drop 37 plays
+  from the previous account?"), as the web never sends a play to an account signed in later
+  (`docs/history.md`).
+
+---
+
+## 10. Security and privacy
+
+| Topic | Rule |
+|---|---|
+| Secrets on the Disc | Only the device token and server address, in `/usr/data/cadence/device.json`, mode 0600, written tmp + fsync + rename. Never on the card (removable). No password, no SSO cookie, no email ever stored or sent by the Disc. |
+| Secrets on the server | Only the token's SHA-256 (as Android). Device codes and PINs in memory, single use, short-lived. |
+| Transport | HTTPS with CA check by default; plain HTTP only by explicit opt-in to a private address (3.2). |
+| Scope | A Disc token opens `/api/disc/v1/*` only: never the web's cookie routes, never the Android upload routes, never admin. |
+| Account checks | Every request re-checks that the account is still allowed (as `requireDevice`). |
+| Rate limits | Link start 10/min/IP, link poll per `interval`, PIN 5/min/IP, approve 5/min/account, audio 600/min/device, plays 30/min/device. |
+| Remote safety | Same-account only, `remote.enabled`, `volumeMax` clamp (8.6). |
+| Discord | The Disc holds no Discord token or account data; Cadence keeps the OAuth token server-side as today. Presence is off per Disc until turned on. Covers reach Discord only as sealed, expiring `/pub/art` links. |
+| Logging | The server logs device id, never the token. The Disc logs nothing that contains the token. |
+| Privacy doc | diskOS `docs/PRIVACY.md` must list the new destination (the user's own Cadence server, HTTPS, what is sent: device name, model, firmware, play events, player state, battery and storage figures). Disc side, later. |
+| Lost Disc | Revoke from the web (Settings > Discs > Unlink). The synced files stay on the card (they are plain music files). |
+
+---
+
+## 11. Failure modes
+
+| Failure | Behaviour |
+|---|---|
+| Wi-Fi drops during a download | `.part` stays; the next pass resumes with `Range` + `If-Range` |
+| Wi-Fi drops while streaming | The current song plays to its end from the cache file; the next one plays if prefetched, else the queue pauses with "Waiting for Wi-Fi" |
+| Server restart | In-memory hub and link codes are lost; SSE reconnects and re-posts state; a pending link starts again |
+| Source down (Drive quota, Telegram logout, Navidrome off) | 502 on audio; manifest marks those files `keep` (7.6); nothing is deleted |
+| Song removed in Cadence | Tombstone in the library delta; next complete manifest drops it; the file is deleted on the card |
+| Card full | Free-space check before each file; the pass stops with `partial` and the report says why |
+| Card swapped | `index.tsv` belongs to the card; a card without one starts empty; one from another account asks first (7.5) |
+| Card in USB Storage mode | Sync and streaming stop; plays still queue to `/usr/data` |
+| Transcode mismatch (digest) | Delete `.part`, retry once, then report `code: "digest"` and skip |
+| Clock wrong | TLS unaffected (no date check); plays corrected per 3.5 |
+| Token rotated but answer lost | Old token valid 10 more minutes; the Disc retries the rotate with the old token |
+| Rescan fails or is cancelled | Files are on the card anyway; the next pass rescans again (flag in `/usr/data/cadence/state.json`) |
+| Stock player in another mode (USB DAC, BT sink, AirPlay) | Remote `play`-like commands ack `busy`; the state report says the mode |
+
+---
+
+## 12. Endpoint summary
+
+### 12.1 Reused as is (behaviour or code, no change)
+
+| Existing | Used for |
+|---|---|
+| `live/hub.ts` `connect`/`disconnect`/`sendTo` | Disc as a live tab |
+| `live/devices.ts` `report`, `cleanState`, `positionNow`, `devicesOf` | Disc state, the web's device list |
+| `POST /api/live/send` | "Play on the Disc" from the web |
+| `GET /api/live/time` | (optional) clock sample |
+| `history/plays.ts` `cleanPlay`, `savePlays`; `routes/history.ts` `takeBatch` | Disc plays |
+| `history/rule.ts` | Counting rule (same as diskOS's) |
+| `routes/shared.ts` `streamShared` | `original` profile, transcode input |
+| `routes/ahead.ts` reader logic | Prefetch warm-up |
+| `songs/art.ts` `artAt` + ffmpeg `mjpeg` | Covers (baseline JPEG) |
+| `songs/store.ts` `hashFile` | `fp` fingerprint |
+| `sources/discord.ts` `discordSetPresence`, `routes/discord.ts` `coverFor`, `sources/presenceArt.ts` `putCover`/`getCover`, `/pub/art/<token>` | Discord presence for the Disc (8.7) |
+| `sources/listCache.ts`, `listSongs`, Navidrome `allSongs`, likes and playlists tables | Catalog input |
+| Android bridge token design (`android/devices.ts`) | Model for Disc tokens |
+
+### 12.2 Extended (small changes to existing code)
+
+| Change | Where |
+|---|---|
+| `Tab.kind` gains `"disc"` | `server/src/live/hub.ts`, `routes/live.ts` |
+| Optional `disc` status kept per tab and added to `devices` events | `server/src/live/devices.ts` |
+| Command `id` field; new command kinds (8.3); `ack` event | `live/devices.ts`, web `lib/devices.ts`, `DevicesDialog.vue`, `RemoteBar.vue` |
+| `DEVICES` gains `"disc"`; optional `end`, `via`, `clock` columns on `plays` | `server/src/history/plays.ts`, `docs/history.md` |
+| `THUMB_SIZES` gains `360` | `server/src/songs/art.ts` |
+| Discord presence driven from Disc state reports (server-side driver, pause grace, 5-minute refresh, last-setter rule) | NEW module beside `server/src/live/devices.ts`, calling REUSED `discordSetPresence` (`sources/discord.ts`) and `coverFor` (`routes/discord.ts`) |
+| "Keep on Disc" toggles on playlist/album/song menus | web `lib/songMenu.ts` and collection hero |
+
+### 12.3 New on the Cadence side
+
+| Method | Path | Auth | Section |
+|---|---|---|---|
+| POST | `/api/disc/v1/link/start` | public | 4.2 |
+| POST | `/api/disc/v1/link/poll` | public | 4.2 |
+| POST | `/api/disc/v1/link/pin` | public | 4.4 |
+| GET | `/api/disc/v1/hello` | bearer | 4.7 |
+| POST | `/api/disc/v1/token/rotate` | bearer | 4.6 |
+| DELETE | `/api/disc/v1/self` | bearer | 4.6 |
+| GET | `/api/disc/v1/library/changes` | bearer | 5.2 |
+| GET | `/api/disc/v1/art/:ref` | bearer | 5.3 |
+| GET, HEAD | `/api/disc/v1/songs/:key/audio` | bearer | 6.3 |
+| POST | `/api/disc/v1/songs/prepare` | bearer | 6.5 |
+| GET, PUT | `/api/disc/v1/sync/settings` | bearer | 7.2 |
+| POST | `/api/disc/v1/sync/picks` | bearer | 7.2 |
+| GET | `/api/disc/v1/sync/manifest` | bearer | 7.3 |
+| POST | `/api/disc/v1/sync/report` | bearer | 7.3 |
+| GET | `/api/disc/v1/live` | bearer | 8.2 |
+| POST | `/api/disc/v1/state` | bearer | 8.4 |
+| POST | `/api/disc/v1/ack` | bearer | 8.3 |
+| POST | `/api/disc/v1/plays` | bearer | 9.2 |
+| POST | `/api/disc/v1/cover` | bearer | 8.7 |
+| POST | `/api/live/command` | cookie | 8.3 |
+| GET | `/link-disc` (PWA page) | cookie | 4.2 |
+| POST | `/api/discs/approve`, `/api/discs/deny`, `/api/discs/pin` | cookie | 4.2, 4.4 |
+| GET, PATCH, DELETE | `/api/discs`, `/api/discs/:id` | cookie | 4.6 |
+| POST | `/api/discs/:id/rotate` | cookie | 4.6 |
+
+Plus NEW server pieces: `disc_devices` table, `requireDisc` middleware, server-side merged catalog
+with `disc_catalog` change log, tag probe cache (ffprobe), transcode cache with digests, manifest
+builder with cap ranking, server-side smart playlist evaluation (or uploaded key lists, Q4).
+
+---
+
+## 13. Implementation plan
+
+Each phase is usable on its own. Cadence and Disc work in a phase can go in parallel once the phase's
+endpoints are agreed.
+
+### Phase 1: link and report plays
+
+Cadence side (later):
+1. `disc_devices`, `requireDisc`, link start/poll/pin, `hello`, rotate, self-unlink.
+2. Web: Settings > Discs card (list, rename, unlink), `/link-disc` approve page.
+3. `POST /api/disc/v1/plays`; `DEVICES` gains `disc`; History shows "Disc".
+4. Tests with the kit's testing helpers, like the Android bridge's.
+
+Disc side (later):
+1. mbedTLS HTTP/1.1 client module with CA set, Range, header access, hash-while-writing.
+2. Settings > Cadence: server address (keyboard or LAN setup page), link screen with code + QR,
+   unlink.
+3. Play tracker beside the Last.fm watcher; `/usr/data/cadence/plays.jsonl` queue; clock offset.
+4. `docs/PRIVACY.md` entry.
+
+### Phase 2: sync
+
+Cadence side:
+1. Server-side catalog + change log + tag probe cache; `library/changes`; `art` with 360.
+2. Transcode cache with `Repr-Digest`; `songs/:key/audio` with profiles.
+3. Sync settings, picks, manifest with cap ranking, report; "Keep on Disc" in the web.
+
+Disc side:
+1. `catalog.db` and delta fetch.
+2. Sync worker: manifest diff, `.part` downloads, verify, rename, `index.tsv`, deletion rules,
+   charging/battery/card rules, one rescan per pass, playlists into song.db + `.m3u8`.
+3. Cadence > Sync screen: mode presets, cap, progress, last report.
+
+### Phase 3: streaming
+
+Cadence side: `songs/prepare` (warm transcode + read-ahead).
+
+Disc side: Cadence browse screens on the round display (Liked, Playlists, Albums, Artists, Search over
+`catalog.db`); stream cache; streamed queue owner; next-song prefetch; play from card when synced.
+Experiment E1 (progressive play) on a test device.
+
+### Phase 4: remote control
+
+Cadence side: hub `kind: "disc"`, `/api/disc/v1/live`, `state`, `ack`, `POST /api/live/command`, Disc
+panel in the Devices dialog (play/pause, next, prev, seek bar, volume, battery, storage), "Play on
+Snowsky Disc". Discord presence driver for Disc tabs, `POST /api/disc/v1/cover`, "Show on Discord" in
+the Discs card and in `hello`.
+
+Disc side: SSE client, command dispatcher to IPC frames, state reporter, remote settings and volume
+clamp, open/close rules of 8.5. "Show on Discord" switch, cover hash + one-time upload for the
+Disc's own files (8.7).
+
+### Phase 5 (optional)
+
+Likes from the Disc (favourite toggle on a Cadence song -> `PUT /api/likes` through a NEW Disc route),
+Cadence likes <-> diskOS Favourites, Listen together on the Disc, progressive streaming if E1 passes.
+
+---
+
+## 14. Open questions for the owner
+
+| # | Question | Default proposed here |
+|---|---|---|
+| Q1 | Is the Cadence server reached over the internet (HTTPS on the VPS) or also on the home LAN? Should plain HTTP on a LAN ever be allowed? | HTTPS only; LAN HTTP behind an explicit switch, off |
+| Q2 | Default sync format: keep originals (passthrough, FLAC/Opus as they are), or always MP3 320 to save space? | Passthrough with safe transcodes (6.2) |
+| Q3 | Should plays of the user's own files on the card (not from Cadence) go into Cadence's history (as `local:` songs)? | Yes, with a switch on the Disc |
+| Q4 | Smart playlists on the Disc: evaluate rules on the server (more server work, always fresh) or have the web upload the song list when it changes (simpler, stale until the web opens)? | Web uploads the list, server evaluation later |
+| Q5 | Should liking a song on the Disc like it in Cadence, and should Cadence likes become diskOS Favourites? | Phase 5 |
+| Q6 | Plays queue on internal storage (`/usr/data`, survives card removal) or on the card? | `/usr/data`, capped at 2 MB |
+| Q7 | May the Disc set its own clock from Cadence's time when it is clearly wrong? | Off in v1 |
+| Q8 | Remote volume cap: what level is safe on your headphones (0..120 scale)? | 90 |
+| Q9 | Liked songs list as one big NDJSON line, or paged like the other records? | One line, parsed in chunks; page it if over 1000 likes |
+| Q10 | Size cap mode ranking: liked > kept playlists > picks > most played > newest. Right order? | As stated |
+| Q11 | Stream quality default: MP3 320 or 192 (faster start on 2.4 GHz)? | 320, auto-drop to 192 after slow downloads |
+| Q12 | Should the Disc keep the remote channel open while paused on battery (reachable but more drain), or close after 10 minutes? | Close after 10 minutes |
+| Q13 | One Disc per account, or several (a second Disc, a friend's)? | Several; each has its own settings |
+| Q14 | Telegram lists only 200 files and Navidrome 5000 today. Raise those limits for the Disc's whole-library mode? | Leave as is in v1, note in the sync screen |
+| Q15 | Discord covers for your own files on the card: only send covers that are already a JPEG under 256 KB, or add a JPEG encoder to diskOS-artdec so every cover can go? | Only ready JPEGs in v1 |
+| Q16 | Discord pause grace: 30 s (what you asked, and `docs/discord.md`) or 3 min (what the web code does today)? One value for both | 30 s, and fix the web to match |
+
+---
+
+## 15. Unverified items to test on a device
+
+| Item | Why it matters |
+|---|---|
+| `mq_player` playing an `http://` path in local mode | Would allow true streaming without a cache file |
+| Progressive play of a growing file (E1) | Faster stream start |
+| Opus stereo playback reliability on V2.57 | Passthrough of YouTube-downloaded songs |
+| Rescan time for a card with a few thousand files, and its effect on the playing queue | When sync may rescan |
+| MP3 vs AAC vs Opus decode CPU on the X2000 | Stream format choice |
+| Real Wi-Fi throughput of the BCM43438 at home | Stream start time, prefetch depth |
+| Free space and write endurance of `/usr/data` | Plays queue location |
+| SHA-256 speed with mbedTLS on the X2000 | Hash-while-writing cost |
+| Whether stock's Automatic Time sync runs on every Wi-Fi connect | How often the clock is already right |
+| Next/previous IPC frames in a reserved-slot queue | Remote next/prev on streamed songs |
