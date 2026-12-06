@@ -4932,7 +4932,7 @@ int main(int argc, char **argv){
         else if(!strcmp(argv[1],"nowplaying")) start = SCR_NOWPLAYING;
         else if(!strcmp(argv[1],"settings") || !strncmp(argv[1],"settings:",9)) start = SCR_SETTINGS;
         else if(!strcmp(argv[1],"workmode")) start = SCR_WORKMODE;
-        else if(!strcmp(argv[1],"search")) start = SCR_SEARCH;
+        else if(!strcmp(argv[1],"search") || !strncmp(argv[1],"search:",7)) start = SCR_SEARCH;
         else if(!strcmp(argv[1],"quick")) start = SCR_QUICK;
         else if(!strcmp(argv[1],"songinfo")) start = SCR_SONGINFO;
         else if(!strcmp(argv[1],"tune")) start = SCR_TUNE;
@@ -4958,6 +4958,9 @@ int main(int argc, char **argv){
     if(argc>1 && !strcmp(argv[1],"wifi")) wifi_open();   /* deep-link: open Wi-Fi + scan */
     if(argc>1 && !strcmp(argv[1],"bt"))   bt_open();     /* deep-link: open Bluetooth + scan */
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
+#ifdef DISKOS_HOST
+    if(argc>1 && !strncmp(argv[1],"search:",7)) search_host_query(argv[1] + 7);   /* preview: Search with results */
+#endif
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 
     track_state_t st; unsigned last=~0u;
@@ -5307,6 +5310,15 @@ int main(int argc, char **argv){
                     nav_press_ok = 0;
                 if(!nav_press_ok || (lv_indev_get_scroll_obj(g_touch) && lv_indev_get_scroll_dir(g_touch) == LV_DIR_VER))
                     edge_back = 0;
+                /* a pull from the top edge brings Quick Settings down under the finger (the release opens or cancels it) */
+                {
+                    int pdy = p.y - sy, pdx = p.x - sx;
+                    if(!modal_touch && !fsart_touch && !sleep_touch && !rim_own && sy < 40 &&
+                       (screen_drawer_live() || (pdy >= 12 && pdy > 2 * (pdx < 0 ? -pdx : pdx))) &&
+                       screen_drawer_drag(pdy)){
+                        nav_press_ok = 0; edge_back = 0;
+                    }
+                }
             } else if(ts==LV_INDEV_STATE_RELEASED && prev_ts==LV_INDEV_STATE_PRESSED){
                 /* The evdev driver can fuse the final movement into the release frame, so the last PRESSED
                  * sample (lastx/lasty) may lag the true lift point. Fold the release coordinates in (bounds-
@@ -5357,7 +5369,8 @@ int main(int argc, char **argv){
                     if(cur==SCR_QUICK && vert && dy<0 && ady>=g_swipe_thresh && dt<700){
                         screen_back();                       /* swipe up closes quick settings */
                     } else if(cur!=SCR_QUICK && cur!=SCR_SAVER && sy<40 &&
-                              vert && dy>0 && dy>=g_swipe_thresh && dt<700){
+                              ((vert && dy>0 && dy>=g_swipe_thresh && dt<700) ||
+                               (screen_drawer_live() && dy >= 120))){   /* a slow pull past a third of the screen opens too */
                         screen_show(SCR_QUICK);              /* pull down from top edge */
                         quicksettings_refresh(ui_view_playing());
                     } else if(sy >= HOME_SWIPE_Y && vert && dy<0 && ady>=g_swipe_thresh && dt<700 &&
@@ -5397,6 +5410,7 @@ int main(int argc, char **argv){
                     }
                 }
                 edge_back = 0; nav_press_ok = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */
+                if(screen_drawer_live()) screen_drawer_cancel();   /* a pull that did not open: the drawer goes back up */
             }
             if(!shutdown_touch) prev_ts = ts;
         }
