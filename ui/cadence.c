@@ -117,7 +117,7 @@ void cadence_toast(const char *msg){
     pthread_mutex_lock(&g_mu);
     if(g_toast_n < 4) snprintf(g_toasts[g_toast_n++], sizeof g_toasts[0], "%s", msg);
     pthread_mutex_unlock(&g_mu);
-    ui_notify(UI_WAKE_FILES);
+    ui_notify(UI_WAKE_CADENCE);
 }
 
 /* ================================================================ config */
@@ -266,7 +266,7 @@ static void link_ok(const char *buf){
     cad_link_ok ok;
     if(!cad_parse_link_ok(buf, strlen(buf), &ok)){ link_failed("Cadence sent an answer this Disc doesn't understand."); return; }
     pthread_mutex_lock(&g_mu);
-    int same = !g_cfg.account_hash[0] || !strcmp(g_cfg.account_hash, ok.account_hash);
+    int known = g_cfg.account_hash[0] != 0, same = !known || !strcmp(g_cfg.account_hash, ok.account_hash);
     snprintf(g_cfg.token, sizeof g_cfg.token, "%s", ok.token);
     snprintf(g_cfg.device_name, sizeof g_cfg.device_name, "%s", ok.device_name[0] ? ok.device_name : "Snowsky Disc");
     snprintf(g_cfg.account_name, sizeof g_cfg.account_name, "%s", ok.account_name);
@@ -283,9 +283,10 @@ static void link_ok(const char *buf){
     if(!same){
         /* another account (disc.md 8): the old account's queued plays are kept aside until the person says */
         if(cad_queue_count(PLAYS_FILE) > 0) rename(PLAYS_FILE, PLAYS_OTHER);
-        cst_clear();
         pthread_mutex_lock(&g_mu); g_st.plays_other = cad_queue_count(PLAYS_OTHER); g_st.plays_queued = 0; pthread_mutex_unlock(&g_mu);
     }
+    /* the catalog is a cache of one account on one server: kept only for a re-link to the account it holds */
+    if(!same || !known) cst_clear();
     cadence_toast("Linked to Cadence.");
     wake();
 }
@@ -525,13 +526,13 @@ static void do_library(void){
         pthread_mutex_lock(&g_mu);
         g_st.library_updated = now_ms();
         pthread_mutex_unlock(&g_mu);
-        ui_notify(UI_WAKE_FILES);
+        ui_notify(UI_WAKE_CADENCE);
         if(!lc.more) break;
     }
     do_lists();
     int n = cst_count_songs();
     pthread_mutex_lock(&g_mu); g_st.library_busy = 0; g_st.library_songs = n; pthread_mutex_unlock(&g_mu);
-    ui_notify(UI_WAKE_FILES);
+    ui_notify(UI_WAKE_CADENCE);
 }
 
 /* ================================================================ settings, plays, state, acks */
@@ -689,7 +690,7 @@ static int live_event(void *ctx, const char *ev, const char *data, size_t n){
     if(!strcmp(ev, "hello")){
         atomic_store(&g_live_up, 1);
         pthread_mutex_lock(&g_mu); g_st.live = 1; g_st.online = 1; pthread_mutex_unlock(&g_mu);
-        ui_notify(UI_WAKE_FILES);                      /* the UI thread posts its state again */
+        ui_notify(UI_WAKE_CADENCE);                      /* the UI thread posts its state again */
     } else if(!strcmp(ev, "command")){
         char *c = malloc(n + 1);
         if(c){
@@ -698,7 +699,7 @@ static int live_event(void *ctx, const char *ev, const char *data, size_t n){
             if(g_cmd_n < CMD_SLOTS){ g_cmds[(g_cmd_head + g_cmd_n) % CMD_SLOTS] = c; g_cmd_n++; c = NULL; }
             pthread_mutex_unlock(&g_mu);
             free(c);
-            ui_notify(UI_WAKE_FILES);
+            ui_notify(UI_WAKE_CADENCE);
         }
     } else if(!strcmp(ev, "sync")){
         pthread_mutex_lock(&g_mu); g_sync_req = 1; g_jobs |= J_HELLO; pthread_mutex_unlock(&g_mu); wake();
@@ -752,7 +753,7 @@ static void *live_worker(void *arg){
         cad_sse_free(&sse);
         int was_up = atomic_exchange(&g_live_up, 0);
         pthread_mutex_lock(&g_mu); g_st.live = 0; pthread_mutex_unlock(&g_mu);
-        if(was_up) ui_notify(UI_WAKE_FILES);
+        if(was_up) ui_notify(UI_WAKE_CADENCE);
         if(resp.status == 401){ common_status(401, ""); continue; }
         if(resp.status == 403 || resp.status == 404){ fails = 8; }
         LOG("live ended: %s, status %d", cad_http_err(r), resp.status);
@@ -977,7 +978,7 @@ static int dl_progress(int64_t done, int64_t total){
     int changed = pct != g_st.stream_pct;
     g_st.stream_pct = pct;
     pthread_mutex_unlock(&g_mu);
-    if(changed) ui_notify(UI_WAKE_FILES);
+    if(changed) ui_notify(UI_WAKE_CADENCE);
     return 0;
 }
 typedef struct { char name[96]; time_t t; int64_t sz; } sent_t;
@@ -1091,7 +1092,7 @@ static void *dl_worker(void *arg){
             LOG("stream failed: %s (%s)", key, code);
             if(r == DL_NET) sleep(2);
         }
-        ui_notify(UI_WAKE_FILES);
+        ui_notify(UI_WAKE_CADENCE);
     }
     return NULL;
 }
@@ -1163,7 +1164,7 @@ static void sync_status(int state, const char *note){
     g_st.sync_state = state;
     if(note) snprintf(g_st.sync_note, sizeof g_st.sync_note, "%s", note);
     pthread_mutex_unlock(&g_mu);
-    ui_notify(UI_WAKE_FILES);
+    ui_notify(UI_WAKE_CADENCE);
 }
 static int64_t g_prog_base;
 static int sync_progress(int64_t done, int64_t total){
@@ -1238,6 +1239,31 @@ static void fetch_playlists(const manifest *m, char **pending, size_t *plen, siz
         free(mb.buf);
     }
 }
+/* the .m3u8 files this Disc wrote (Cadence/.cadence/playlists.txt): one no longer in a complete manifest is deleted.
+ * Only files from that list are touched, never one the person put in Cadence/Playlists. */
+#define PLAYLISTS_WRITTEN CADENCE_MUSIC_DIR "/.cadence/playlists.txt"
+static void prune_playlists(const manifest *m){
+    FILE *f = fopen(PLAYLISTS_WRITTEN, "r");
+    if(f){
+        char line[CAD_PATH_MAX + 4];
+        while(fgets(line, sizeof line, f)){
+            line[strcspn(line, "\r\n")] = 0;
+            if(!line[0] || !cad_path_ok(line) || strncmp(line, "Cadence/Playlists/", 18)) continue;
+            int keep = 0;
+            for(int i = 0; i < m->npls && !keep; i++) keep = !strcmp(m->pls[i].path, line);
+            if(keep) continue;
+            char full[CAD_PATH_MAX + 32]; snprintf(full, sizeof full, "%s/%s", CADENCE_SD_ROOT, line);
+            if(sd_write_begin()){ unlink(full); sd_write_end(); }
+        }
+        fclose(f);
+    }
+    size_t cap = 64 + (size_t)m->npls * (CAD_PATH_MAX + 1), n = 0;
+    char *b = malloc(cap);
+    if(!b) return;
+    for(int i = 0; i < m->npls; i++) n += (size_t)snprintf(b + n, cap - n, "%s\n", m->pls[i].path);
+    if(sd_write_begin()){ mkdirs(PLAYLISTS_WRITTEN, 0); write_file_atomic(PLAYLISTS_WRITTEN, b, n, 0644); sd_write_end(); }
+    free(b);
+}
 static void sync_report(const char *state, int have, int total, int64_t bytes, const char *fail_json){
     char *body = malloc(24 * 1024), buf[512]; cad_resp resp;
     if(!body) return;
@@ -1278,7 +1304,7 @@ static int sync_pass(void){
         if(!adopt){
             pthread_mutex_lock(&g_mu); g_st.sync_other_account = 1; pthread_mutex_unlock(&g_mu);
             GIVE_BACK();
-            sync_status(CAD_SYNC_IDLE, "This card has music from another Cadence account.");
+            sync_status(CAD_SYNC_IDLE, "Waiting for Use this card.");
             return 0;
         }
         snprintf(ix.account, sizeof ix.account, "%s", acct);
@@ -1445,7 +1471,7 @@ static int sync_pass(void){
         sd_write_end();
         if(!moved){ failed++; continue; }
         pthread_mutex_lock(&g_mu); g_st.sync_done = i + 1; pthread_mutex_unlock(&g_mu);
-        ui_notify(UI_WAKE_FILES);
+        ui_notify(UI_WAKE_CADENCE);
     }
     /* covers for the album folders (cover.jpg, 360 px), when missing */
     for(int i = 0; i < m.ncovers && !stopped; i++){
@@ -1471,6 +1497,7 @@ static int sync_pass(void){
     if(!stopped){
         char *pend = NULL; size_t plen = 0, pcap = 0;
         fetch_playlists(&m, &pend, &plen, &pcap);
+        if(complete) prune_playlists(&m);
         if(pend || m.npls == 0){ write_file_atomic(CADENCE_DATA_DIR "/playlists.pending", pend ? pend : "", plen, 0644); changed |= m.npls > 0; }
         free(pend);
     }
@@ -1661,6 +1688,7 @@ void cadence_post_ack(const char *id, int ok, const char *code){
 void cadence_play_closed(const cad_play *p){
     mkdirs(CADENCE_DATA_DIR, 1);
     if(cad_queue_append(PLAYS_FILE, p)) LOG("couldn't queue a play");
+    LOG("play queued: %s %s, %.0f s of %.0f (%s)", p->key, p->end[0] ? p->end : "counts", p->listened, p->length, p->via);
     static int n;
     if(++n % 50 == 0) cad_queue_trim(PLAYS_FILE, PLAYS_MAX);
     pthread_mutex_lock(&g_mu);

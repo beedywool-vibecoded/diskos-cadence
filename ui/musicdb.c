@@ -2037,6 +2037,35 @@ int mdb_reserved_slot_set(const char *path){
     return 0;
 }
 
+/* Reserved-slot playback for one Cadence song (a synced file or the stream cache): the same isolated seq-0 slot
+ * as a book, with the catalog's tags so Now Playing shows the song, not the cache file name. 1 = ok. */
+int mdb_reserved_slot_set_track(const char *path, const char *title, const char *artist, const char *album, long dur_ms){
+    sqlite3 *d = db(); if(!d || !path || !*path) return 0;
+    if(sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0) != SQLITE_OK) return 0;
+    int ok = 1;
+    if(sqlite3_exec(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) VALUES ("
+                       XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(ok && sqlite3_exec(d, "DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(ok){
+        sqlite3_stmt *st;
+        const char *name = strrchr(path, '/'); name = name ? name + 1 : path;
+        if(sqlite3_prepare_v2(d, "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DURATION,IS_CUE,IS_ISO,IS_DSD,OFFSET) VALUES ("
+                                 XSTR(DISKOS_RSV_LISTID) ",?1,?2,?3,?4,?5,'',?6,0,0,0,0);", -1, &st, NULL) == SQLITE_OK){
+            sqlite3_bind_text(st, 1, path, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 3, title && *title ? title : name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 4, album ? album : "", -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 5, artist ? artist : "", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(st, 6, dur_ms > 0 ? dur_ms : 86400000);   /* never 0: an instant EOF in Single mode */
+            if(sqlite3_step(st) != SQLITE_DONE) ok = 0;
+            sqlite3_finalize(st);
+        } else ok = 0;
+    }
+    if(ok && sqlite3_exec(d, "COMMIT;", 0, 0, 0) == SQLITE_OK) return 1;
+    sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
+    return 0;
+}
+
 /* Reserved-slot playback for a user PLAYLIST. diskOS's type-5 play always resolves to seq 0, so before
  * the reservation a playlist play hit the wrong list, and after it hit the reserved BOOK slot. This
  * copies the playlist's members INTO the reserved slot so seq 0 plays the playlist isolated (and also

@@ -54,6 +54,7 @@ static const unsigned char s_figure[SCR_COUNT] = {
     [SCR_BT_INFO] = 31, [SCR_WORKMODE] = 32, [SCR_LASTFM] = 33,
     [SCR_DEBUG] = 34, [SCR_CASTPICK] = 40, [SCR_CUSTOM_PICKER] = 35, [SCR_CUSTOM_PAGE] = 36,
     [SCR_CUSTOM_OVERLAYS] = 37, [SCR_CUSTOM_FONT] = 38, [SCR_CUSTOM_PREVIEW] = 39, [SCR_DEVICE_NAMES] = 41,
+    [SCR_CADENCE] = 42, [SCR_CADLIST] = 43, [SCR_CADSET] = 44,
 };
 int screen_figure_number(int which){
     return which >= 0 && which < SCR_COUNT ? s_figure[which] : 0;
@@ -195,6 +196,9 @@ static void transition(int from, int to, int dir)
     else if (to == SCR_CUSTOM_FONT) settings_font_refresh();
     else if (to == SCR_CUSTOM_PREVIEW) custom_preview_enter();   /* reads the draft; never begins one explicitly (a read begins one only if none exists) */
     else if (to == SCR_CUSTOM_PICKER) custom_picker_enter();   /* a fresh scan of CustomCover on every entry */
+    else if (to == SCR_CADENCE) cadence_ui_hub_enter();     /* the hub, lists and pages are rebuilt on every entry */
+    else if (to == SCR_CADLIST) cadence_ui_list_enter();
+    else if (to == SCR_CADSET) cadence_ui_set_enter();
     else if (to == SCR_NPHUB) nphub_refresh();   /* book-aware hub (Chapters for audiobooks) */
     else if (to == SCR_NOWPLAYING) ui_np_enter();
     else if (to == SCR_SAVER) saver_show_sync();
@@ -473,6 +477,9 @@ void screens_init(void)
     s_roots[SCR_CUSTOM_FONT] = screen_make_root(parent);
     s_roots[SCR_CUSTOM_PREVIEW] = screen_make_root(parent);
     s_roots[SCR_DEVICE_NAMES] = screen_make_root(parent);
+    s_roots[SCR_CADENCE] = screen_make_root(parent);
+    s_roots[SCR_CADLIST] = screen_make_root(parent);
+    s_roots[SCR_CADSET] = screen_make_root(parent);
 
     /* depth scrim: a full-screen translucent-black overlay, created LAST so it sits above the
      * roots in sibling order; re-parented in z during a transition to dim the screen beneath the
@@ -520,6 +527,9 @@ void screens_init(void)
     settings_font_create(s_roots[SCR_CUSTOM_FONT]);
     custom_preview_create(s_roots[SCR_CUSTOM_PREVIEW]);
     dnui_create(s_roots[SCR_DEVICE_NAMES]);
+    cadence_ui_hub_create(s_roots[SCR_CADENCE]);
+    cadence_ui_list_create(s_roots[SCR_CADLIST]);
+    cadence_ui_set_create(s_roots[SCR_CADSET]);
     apps_create(s_roots[SCR_APPS]);
     nphub_create(s_roots[SCR_NPHUB]);
     plpick_create(s_roots[SCR_PLPICK]);

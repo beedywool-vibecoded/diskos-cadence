@@ -3,6 +3,7 @@
 /* Copyright (C) 2026 diskOS contributors */
 #include "indic.h"
 #include "ui.h"
+#include "cadence.h"
 #include "ui_dialog.h"
 #include "theme.h"
 #include "theme_kit.h"
@@ -595,6 +596,8 @@ static int transport_local(const char *cmd)
             return 0;
         }
     }
+    if((is_next || is_prev) && cadence_play_transport(is_next)) return 0;   /* the Cadence queue picks the song */
+    if(is_toggle) cadence_play_note_toggle();
     ui_note_transport_sent();
     if(ipc_send_cmd(cmd) < 0){ ui_toast("Player busy - try again"); return -1; }
     if(is_toggle){

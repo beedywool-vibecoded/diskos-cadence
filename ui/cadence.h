@@ -92,7 +92,11 @@ const char *cadence_device_name(void);
 int  cadence_clock(int64_t *server_minus_mono);           /* 1 = a measured offset this boot */
 const char *cadence_boot_id(void);
 void cadence_toast(const char *msg);                      /* any thread: shown by the next tick */
-/* from cadence_play.c */
+/* from cadence_play.c (UI thread) */
 void cadence_play_tick(void);
+int  cadence_play_keys(const char *const *keys, int n, int start, double position, int playing);   /* 1 = taken */
+int  cadence_play_active(void);                           /* the Cadence queue owns playback */
+int  cadence_play_transport(int next);                    /* next/previous while it does; 1 = handled */
+void cadence_play_note_toggle(void);                      /* a play/pause tap (a pause is not a song's end) */
 int  cadence_command_take(char *json, size_t cap);        /* the next live command for the UI thread, 1 = got one */
 #endif

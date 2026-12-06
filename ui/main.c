@@ -31,6 +31,7 @@
 #include "fb_pan.h"
 #include "controls.h"
 #include "screens.h"
+#include "cadence.h"
 #include "modes.h"
 #include "receiver.h"
 #include "device_names_ui.h"
@@ -2433,6 +2434,23 @@ int ui_play_book(const char *path, long resume_ms){
     return 1;
 }
 
+/* Play one Cadence song (cadence_play.c owns the queue): the reserved slot like a book, Single play-mode so the
+ * file ends cleanly and Cadence picks the next one, but no book session (no bookmark, no resume). 1 = sent. */
+int ui_play_cadence_file(const char *path, const char *title, const char *artist, const char *album, long dur_ms){
+    if(local_start_refuse()) return 0;
+    if(modes_output_busy()){ ui_toast("Switching output - try again"); return 0; }
+    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
+    if(!path || !*path || strlen(path) >= TRACK_PATH_MAX) return 0;
+    if(!mdb_reserved_slot_set_track(path, title, artist, album, dur_ms)){ ui_toast("Couldn't play that song"); return 0; }
+    if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");   /* LOCALPLAYER work-mode, as ui_play_book */
+    if(send_play_mode(4) != 0){ ui_toast("Couldn't play that song"); return 0; }   /* Single: the file ends, Cadence plays the next */
+    g_book_single_mode = 1;                                 /* the next music play restores the person's play-mode */
+    if(!ui_play_list(5, "", 1)) return 0;
+    g_play_pending = 0;
+    return 1;
+}
+
+static void cadence_tick_cb(lv_timer_t *t){ (void)t; cadence_tick(); }
 static int book_track_evidence(unsigned *gen){
     if(!ipc_confirmed_snapshot(gen)) return 0;
     track_state_t st; ipc_get_state(&st);
@@ -4852,6 +4870,8 @@ int main(int argc, char **argv){
       run_bounded(a, 6000); }                    /* load system clock from RTC; bounded so a busy I2C/RTC can't wedge boot */
     lv_timer_create(hwclock_save_tick, 300000, NULL); /* write system time back to the RTC every 5 min */
     g_t_clock = lv_timer_create(clock_tick, 10000, NULL);   /* refresh wall clock every 10s */
+    cadence_init(); cadence_ui_init();               /* Cadence: workers start idle (nothing until linked and on Wi-Fi) */
+    lv_timer_create(cadence_tick_cb, 250, NULL);
     g_t_book=lv_timer_create(book_tick, 400, NULL);   /* drive the audiobook session: confirm load, resume, checkpoint */
     clock_tick(NULL);                           /* set immediately */
     g_t_status = lv_timer_create(status_poll_cb, 3000, NULL); /* charging/battery/wifi every 3s (BT every ~12s inside); runs at screen-off */
@@ -4945,6 +4965,7 @@ int main(int argc, char **argv){
         else if(!strcmp(argv[1],"hub")) start = SCR_NPHUB;
         else if(!strcmp(argv[1],"upnext")) start = SCR_UPNEXT;
         else if(!strcmp(argv[1],"datetime")) start = SCR_DATETIME;
+        else if(!strncmp(argv[1],"cadence",7)) start = SCR_APPS;   /* opened below, the way a tap on its tile does */
     }
     screen_show(start);
     if(argc > 1 && !strncmp(argv[1], "settings:", 9)) settings_open_key(argv[1] + 9);
@@ -4958,6 +4979,7 @@ int main(int argc, char **argv){
     if(argc>1 && !strcmp(argv[1],"wifi")) wifi_open();   /* deep-link: open Wi-Fi + scan */
     if(argc>1 && !strcmp(argv[1],"bt"))   bt_open();     /* deep-link: open Bluetooth + scan */
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
+    if(argc>1 && !strncmp(argv[1],"cadence",7)){ cadence_open(); if(argv[1][7] == ':') cadence_ui_open_page(argv[1] + 8); }   /* cadence, cadence:sync|settings|link|songs */
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 
     track_state_t st; unsigned last=~0u;
@@ -5030,6 +5052,7 @@ int main(int argc, char **argv){
         delivery=ui_wake_topics(delivery|ui_wake_take());
         if(delivery&UI_WAKE_SCAN){scanner_poll(NULL);delivery&=~UI_WAKE_SCAN;}
         if(delivery&UI_WAKE_NAMES){dnui_deliver();delivery&=~UI_WAKE_NAMES;}
+        if(delivery&UI_WAKE_CADENCE){cadence_tick();delivery&=~UI_WAKE_CADENCE;}
         if((delivery&(UI_WAKE_IPC|UI_WAKE_STILL)) ||
            (custom_still_waiting() && (int32_t)(lv_tick_get()-still_due)>=0)){
             custom_still_tick();still_due=lv_tick_get()+1000;

@@ -5,7 +5,8 @@
 enum {
     UI_WAKE_IPC=1u, UI_WAKE_WIFI=2u, UI_WAKE_BT=4u,
     UI_WAKE_SCAN=8u, UI_WAKE_NAMES=16u, UI_WAKE_STILL=32u,
-    UI_WAKE_ART=64u, UI_WAKE_SHARP=128u, UI_WAKE_FILES=256u
+    UI_WAKE_ART=64u, UI_WAKE_SHARP=128u, UI_WAKE_FILES=256u,
+    UI_WAKE_CADENCE=512u   /* cadence.c workers: a mailbox or status changed (cadence_tick reads it) */
 };
 /* Optional in isolated host fixtures. Publication always precedes this hint;
  * consumers re-read their durable mailbox on the owning UI thread. */
