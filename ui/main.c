@@ -4861,8 +4861,10 @@ int main(int argc, char **argv){
     g_t_wx  = lv_timer_create(weather_poll, 1000, NULL);  /* apply weather + retry/refresh */
     if(cfg_get_int("weather_on", 1)) weather_fetch_async();   /* first fetch - only with Weather on (Settings off = no network use) */
     g_t_lyr = lv_timer_create(lyrics_poll, 500, NULL);    /* apply finished lyrics fetch */
-    lastfm_init();                                        /* load Last.fm config + offline queue */
-    lv_timer_create(lastfm_tick, 1000, NULL);            /* watch play-state + drive scrobbles */
+    if(DISKOS_LASTFM){                                    /* lastfm.h: off in this build = never started */
+        lastfm_init();                                    /* load Last.fm config + offline queue */
+        lv_timer_create(lastfm_tick, 1000, NULL);        /* watch play-state + drive scrobbles */
+    }
     /* Scanner completion is delivered from its durable mailbox. */
 
     if(!books_ensure_migrated())                         /* move any .m4b left in SONG out to BOOKS (upgrade / no-rescan devices) so books never sit in the music queue */

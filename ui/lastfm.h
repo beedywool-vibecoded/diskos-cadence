@@ -4,6 +4,12 @@
 #define LASTFM_H
 #include "ipc.h"   /* track_state_t */
 
+/* Last.fm in this build: 0 = left out of the UI (no Apps tile, no screen to open) and never started (no watcher, no
+ * worker, no network traffic to Last.fm); the code stays compiled, dormant. This fork ships with it off. */
+#ifndef DISKOS_LASTFM
+#define DISKOS_LASTFM 0
+#endif
+
 /* Auth flow states (returned by lastfm_auth_state) */
 enum { LFM_AUTH_IDLE=0, LFM_AUTH_TOKEN, LFM_AUTH_WAIT, LFM_AUTH_OK, LFM_AUTH_ERR };
 

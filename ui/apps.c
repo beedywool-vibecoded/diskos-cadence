@@ -4,6 +4,7 @@
 #include "theme.h"
 #include "theme_kit.h"
 #include "anim.h"
+#include "lastfm.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -88,8 +89,8 @@ void apps_reload(void){
     lv_obj_clean(g_list);
     scan_apps();
     /* Weather is not a tile here anymore - it opens by tapping the home weather glance (glance->detail). */
-    /* built-in: Last.fm scrobbling (the FA lastfm brand glyph) */
-    make_tile(LFM_ICON, TF(ICON_28), "Last.fm", lastfm_row_cb, NULL);
+    /* built-in: Last.fm scrobbling (the FA lastfm brand glyph), when this build has it (lastfm.h) */
+    if(DISKOS_LASTFM) make_tile(LFM_ICON, TF(ICON_28), "Last.fm", lastfm_row_cb, NULL);
     /* homebrew apps from /usr/data/apps */
     for(int i=0;i<g_napps;i++) make_tile(LV_SYMBOL_FILE, TF(ICON_28), g_apps[i].name, app_row_cb, (void*)(uintptr_t)i);
     /* built-in: Settings */
