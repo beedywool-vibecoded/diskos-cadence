@@ -32,6 +32,7 @@
 static lv_obj_t *g_ssh, *g_pw, *g_serial, *g_warn, *g_btnlbl;
 static int  g_on = 0;
 static char g_pwtext[16] = "";
+int debug_mode_active(void){ return g_on; }   /* remote debug access is on (themes may show developer readouts) */
 
 extern int ui_run_bounded(char *const argv[], int timeout_ms);   /* main.c: bounded fork+exec */
 

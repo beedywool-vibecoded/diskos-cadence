@@ -163,6 +163,8 @@ def m3e_fonts(src, conv, tmp):
         jobs.append(('m3e_icon_%d' % px, [(symbols(0, px), remap + ',' + own), (symbols(1, px), remap_f)], px, fb))
     for px in (20, 24, 28, 32, 44):             # filled: chosen / current / transport
         jobs.append(('m3e_iconf_%d' % px, [(symbols(1, px), remap + ',' + remap_f + ',' + own)], px, None))
+    # Now Playing without a cover: one large filled music note (drawn into the backdrop once)
+    jobs.append(('m3e_note_64', [(symbols(1, 64), '0x%X=>0xF001' % cps['music_note'])], 64, None))
     made = []
     for stem, parts, px, fb in jobs:
         name, out = 'diskos_' + stem, APP / ('font_' + stem + '.c')

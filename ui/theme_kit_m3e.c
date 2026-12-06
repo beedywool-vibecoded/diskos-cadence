@@ -12,9 +12,10 @@
  *   dialogs, 12 px snackbars, 52 x 32 switches. M3 shapes (A8 masks drawn once) only where the kit uses them: the
  *   play key, a circle while paused and a squircle while playing.
  * - Motion: the kit's curves as LVGL paths, press squish (scale 232/256) on a spring; all of it off with Animations.
- * - Cover only: Now Playing can be just the cover, round and full-bleed, turning slowly like a disc while playing and
- *   coasting to a stop on pause. Tap shows the controls for a few seconds. The rotation is a fixed-point bilinear
- *   loop into an opaque buffer (as the vinyl saver's), so LVGL only copies it.
+ * - Now Playing: the cover as the backdrop, scaled once per picture with the scrim baked in, the page over it.
+ * - Cover only (a chip on Now Playing): the page put away, just the cover, round and full-bleed, turning slowly like a
+ *   disc while playing and coasting to a stop on pause; a tap brings the page back. The rotation is a fixed-point
+ *   bilinear loop into an opaque buffer (as the vinyl saver's), so LVGL only copies it.
  * Seek handling, actions and the CORE/REACHABLE controls stay in ui.c / home.c / main.c: this file moves and paints. */
 #include "theme.h"
 #include "theme_kit.h"
@@ -24,6 +25,7 @@
 #include "ui_dialog.h"
 #include "m3_color.h"
 #include "i18n.h"
+#include "lvgl/src/display/lv_display_private.h"   /* the redraw readout counts the invalid areas */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -492,11 +494,52 @@ static void m3e_style(lv_obj_t *o, kit_role_t r){
     }
 }
 
+/* A switch row's trailing edge: the switch ends where an action row's chevron ink ends (Settings draws the chevron
+ * right-aligned to x 250 of its 268 px row, so its ink ends the glyph's right bearing short of that). The screens
+ * place their switches for a 44 x 24 one; before the next frame each Material switch in a row is moved so its right
+ * edge sits at that inset (vertical centring is the screens' own: Settings centres on the caption line). */
+static lv_obj_t *g_sw_pending[16];
+static int row_trail(void){
+    static int trail = -1;
+    if(trail < 0){
+        lv_font_glyph_dsc_t g;
+        int rb = lv_font_get_glyph_dsc(&diskos_m3e_icon_24, &g, 0xF054, 0) ? g.adv_w - g.ofs_x - g.box_w : 6;
+        trail = 268 - 250 + (rb > 0 ? rb : 0);
+    }
+    return trail;
+}
+static void sw_fix_cb(lv_event_t *e){
+    (void)e;
+    for(int i = 0; i < (int)(sizeof g_sw_pending / sizeof g_sw_pending[0]); i++){
+        lv_obj_t *sw = g_sw_pending[i];
+        if(!sw) continue;
+        g_sw_pending[i] = NULL;
+        lv_obj_remove_event_cb_with_user_data(sw, forget_cb, &g_sw_pending[i]);
+        lv_obj_t *row = lv_obj_get_parent(sw);
+        if(!row || lv_obj_get_style_layout(row, 0) != LV_LAYOUT_NONE) continue;   /* a flex row places it itself */
+        lv_obj_update_layout(row);
+        lv_area_t r, a; lv_obj_get_coords(row, &r); lv_obj_get_coords(sw, &a);
+        if(lv_area_get_width(&r) < 200) continue;
+        int dx = (r.x2 - row_trail()) - a.x2;
+        if(dx) lv_obj_set_x(sw, lv_obj_get_style_x(sw, 0) + dx);
+    }
+}
+static void sw_pending_add(lv_obj_t *sw){
+    static int hooked;
+    if(!hooked && lv_display_get_default()){
+        lv_display_add_event_cb(lv_display_get_default(), sw_fix_cb, LV_EVENT_REFR_START, NULL);
+        hooked = 1;
+    }
+    for(int i = 0; i < (int)(sizeof g_sw_pending / sizeof g_sw_pending[0]); i++)
+        if(!g_sw_pending[i]){ track(&g_sw_pending[i], sw); return; }
+}
+
 /* the shared Settings switch, M3: a 52 x 32 track (outlined when off), a 16 px knob that grows to 24 px when on */
 static void m3e_toggle(lv_obj_t *sw){
     const m3_scheme_t *s = S();
     motion_init();
     kit_keep(sw);
+    sw_pending_add(sw);
     lv_obj_set_size(sw, 52, 32);
     lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
@@ -737,11 +780,36 @@ static void m3e_home(const home_parts_t *p){
 }
 
 /* ================================================================ Now Playing */
-#define NP_PP     96                    /* the play key */
-#define NP_SIDE   64                    /* previous / next */
-#define NP_KEYS_Y 226                   /* the transport's centre line */
-#define NP_COVER  96                    /* the round cover */
-static lv_obj_t *g_np_root, *g_np_pp, *g_np_ppbg, *g_np_cover, *g_np_cover_img, *g_np_prev, *g_np_next, *g_np_ring;
+/* The cover as backdrop: the album cover fills the round screen and the page sits on it. The picture is scaled once
+ * per cover into an opaque 360 px buffer with the scrim baked in (the surface colour rising from the middle toward the
+ * bottom, so the text and the keys below read on on_surface, and a soft band under the bezel's seek ring), so LVGL
+ * only copies it, and a ring, time or title update repaints just its own small box. No cover: a primary-container
+ * surface with a large music note in its place. The scrim and every control are the scheme's roles: the seed's
+ * (Blue by default) or, only with "From the cover", the art's own scheme.
+ * Over it: the title and artist just below the middle, roundbar's transport row (previous / next secondary-container
+ * circles, the play key a primary-container circle that turns into a squircle while playing), the times under it,
+ * and four small chips on an arc at the top (play order, favourite or the book's sleep timer, Beam, Cover only). */
+#define NP_W        360
+#define NP_PP       76                  /* the play key */
+#define NP_SIDE     56                  /* previous / next */
+#define NP_KEYS_Y   270                 /* the transport's centre line */
+#define NP_KEY_GAP  14                  /* between the play key and its neighbours */
+#define NP_TITLE_Y  172                 /* the title's top: its middle a little below the screen's */
+#define NP_ARTIST_Y 201
+#define NP_TIMES_Y  314
+#define NP_CHIP     40                  /* the top chips, on an arc of this radius, 12 and 36 degrees off the top */
+#define NP_CHIP_R   124
+#define NP_RING_D   340                 /* the seek ring (ui.c's seek band follows its size) */
+/* the baked scrim: none above SCRIM_Y0, rising to SCRIM_MAX at SCRIM_Y1 (smoothstep), SCRIM_END at the bottom */
+#define SCRIM_Y0    96
+#define SCRIM_Y1    214
+#define SCRIM_MAX   237                 /* 93 % */
+#define SCRIM_END   247                 /* 97 % */
+#define BAND_R0     146                 /* the band under the ring: from this radius ... */
+#define BAND_R1     156                 /* ... to full strength here, to the glass */
+#define BAND_A      120                 /* 47 % */
+static lv_obj_t *g_np_root, *g_np_pp, *g_np_ppbg, *g_np_prev, *g_np_next, *g_np_ring, *g_np_bd, *g_np_co_btn;
+static lv_obj_t *g_np_chips[4];         /* mode, fav, sleep, beam (ui.c's) */
 static int g_np_playing = -1;
 
 static void pp_state_cb(lv_event_t *e){   /* the play key's shape follows the label's press (squish + lighten) */
@@ -751,29 +819,234 @@ static void pp_state_cb(lv_event_t *e){   /* the play key's shape follows the la
     else lv_obj_remove_state(g_np_ppbg, LV_STATE_PRESSED);
 }
 static np_parts_t g_npp;               /* Now Playing's parts while it exists */
-static void np_gone_cb(lv_event_t *e){ (void)e; memset(&g_npp, 0, sizeof g_npp); }
+
+/* ---- the backdrop buffer ---- */
+static uint32_t *g_bd_buf;
+static lv_image_dsc_t g_bd_dsc;
+static lv_timer_t *g_bd_timer;
+static int g_bd_dirty = 1;
+static const void *g_bd_src_data;      /* the pixels the buffer was made from (NULL = no cover) */
+static uint32_t g_bd_surface, g_bd_pc;  /* and the scheme it was made with */
+static double g_bd_ms;                  /* the last build's cost */
+
+static int np_visible(void){ return g_np_root && screen_current() == SCR_NOWPLAYING; }
+static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+static inline uint32_t co_lerp(uint32_t a, uint32_t b, uint32_t w){   /* per channel, w in 0..256 */
+    uint32_t rb = (((a & 0x00FF00FFu) * (256 - w) + (b & 0x00FF00FFu) * w) >> 8) & 0x00FF00FFu;
+    uint32_t ag = ((((a >> 8) & 0x00FF00FFu) * (256 - w) + ((b >> 8) & 0x00FF00FFu) * w)) & 0xFF00FF00u;
+    return rb | ag;
+}
+/* the picture Now Playing shows now: the sharp 360 px cover, else this track's 148 px RAM cover (ui.c's choice) */
+static const lv_image_dsc_t *np_picture(void){
+    const lv_image_dsc_t *s = sharp_cover_get();
+    if(s && s->data && s->header.w >= 16 && s->header.h >= 16 &&
+       (s->header.cf == LV_COLOR_FORMAT_ARGB8888 || s->header.cf == LV_COLOR_FORMAT_XRGB8888)) return s;
+    if(!g_npp.cover_img) return NULL;
+    const void *src = lv_image_get_src(g_npp.cover_img);
+    if(!src || lv_image_src_get_type(src) != LV_IMAGE_SRC_VARIABLE) return NULL;
+    const lv_image_dsc_t *d = src;
+    if(d->data && d->header.w >= 16 && d->header.h >= 16 &&
+       (d->header.cf == LV_COLOR_FORMAT_ARGB8888 || d->header.cf == LV_COLOR_FORMAT_XRGB8888)) return d;
+    return NULL;
+}
+/* no cover: the music note (Material Symbols' filled music_note, 64 px), drawn once into the buffer between the chips
+ * and the title */
+#define NOTE_CY 128
+static void bd_note(uint32_t ink){
+    lv_font_glyph_dsc_t g;
+    if(!lv_font_get_glyph_dsc(&diskos_m3e_note_64, &g, 0xF001, 0) || !g.box_w || !g.box_h) return;
+    lv_draw_buf_t *mb = lv_draw_buf_create(g.box_w, g.box_h, LV_COLOR_FORMAT_A8, LV_STRIDE_AUTO);
+    if(!mb) return;
+    if(lv_font_get_glyph_bitmap(&g, mb)){                   /* (it fills and returns the draw buffer) */
+        int stride = (int)mb->header.stride, x0 = NP_W / 2 - g.box_w / 2, y0 = NOTE_CY - g.box_h / 2;
+        for(int y = 0; y < g.box_h; y++){
+            const uint8_t *m = mb->data + y * stride;
+            uint32_t *o = g_bd_buf + (y0 + y) * NP_W + x0;
+            for(int x = 0; x < g.box_w; x++) if(m[x]) o[x] = co_lerp(o[x], ink, (uint32_t)(m[x] + (m[x] >> 7))) | 0xFF000000u;
+        }
+    }
+    lv_draw_buf_destroy(mb);
+}
+/* one build: the cover scaled to cover the square (centred), or the tonal surface and the note; then the scrim */
+__attribute__((optimize("O2")))
+static void bd_render(void){
+    if(!g_bd_buf) return;
+    const m3_scheme_t *s = S();
+    const lv_image_dsc_t *src = np_picture();
+    double t0 = now_ms();
+    uint32_t surf = s->surface | 0xFF000000u;
+    static uint8_t row_a[NP_W];
+    for(int y = 0; y < NP_W; y++){
+        int a;
+        if(y <= SCRIM_Y0) a = 0;
+        else if(y < SCRIM_Y1){
+            int t = (y - SCRIM_Y0) * 1024 / (SCRIM_Y1 - SCRIM_Y0);                 /* 0..1024 */
+            int st = (int)(((int64_t)t * t * (3 * 1024 - 2 * t)) >> 20);          /* smoothstep, 0..1024 */
+            a = SCRIM_MAX * st / 1024;
+        } else a = SCRIM_MAX + (SCRIM_END - SCRIM_MAX) * (y - SCRIM_Y1) / (NP_W - 1 - SCRIM_Y1);
+        row_a[y] = (uint8_t)a;
+    }
+    if(src){
+        int sw = (int)src->header.w, sh = (int)src->header.h, sst = (int)src->header.stride / 4;
+        const uint32_t *sp = (const uint32_t *)src->data;
+        int side = sw < sh ? sw : sh;
+        int32_t k = (int32_t)(((int64_t)side << 16) / NP_W);                     /* source px per screen px, 16.16 */
+        int32_t ox = ((sw - side) << 16) / 2 + k / 2 - 32768, oy = ((sh - side) << 16) / 2 + k / 2 - 32768;
+        for(int y = 0; y < NP_W; y++){
+            uint32_t *o = g_bd_buf + y * NP_W;
+            int32_t v = oy + y * k; if(v < 0) v = 0;
+            int yi = v >> 16; uint32_t fy = (v >> 8) & 0xFF;
+            if(yi >= sh - 1){ yi = sh - 2; fy = 255; }
+            const uint32_t *r0 = sp + yi * sst, *r1 = r0 + sst;
+            int32_t u = ox;
+            for(int x = 0; x < NP_W; x++, u += k){
+                int32_t uu = u < 0 ? 0 : u;
+                int xi = uu >> 16; uint32_t fx = (uu >> 8) & 0xFF;
+                if(xi >= sw - 1){ xi = sw - 2; fx = 255; }
+                o[x] = co_lerp(co_lerp(r0[xi], r0[xi + 1], fx), co_lerp(r1[xi], r1[xi + 1], fx), fy);
+            }
+        }
+    } else {
+        uint32_t pc = s->pc | 0xFF000000u;
+        for(int i = 0; i < NP_W * NP_W; i++) g_bd_buf[i] = pc;
+    }
+    /* the scrim, with the band under the ring folded in */
+    const int r0 = BAND_R0 * BAND_R0, r1 = BAND_R1 * BAND_R1;
+    for(int y = 0; y < NP_W; y++){
+        uint32_t *o = g_bd_buf + y * NP_W;
+        int ay = row_a[y], dy = y - NP_W / 2;
+        for(int x = 0; x < NP_W; x++){
+            int dx = x - NP_W / 2, d2 = dx * dx + dy * dy, a = ay;
+            if(d2 > r0){
+                int ab = d2 >= r1 ? BAND_A : BAND_A * (d2 - r0) / (r1 - r0);
+                a = a + (255 - a) * ab / 255;
+            }
+            o[x] = (a ? co_lerp(o[x], surf, (uint32_t)(a + (a >> 7))) : o[x]) | 0xFF000000u;
+        }
+    }
+    if(!src) bd_note(s->on_pc | 0xFF000000u);              /* over the scrim: the whole note in on_primary_container */
+    g_bd_ms = now_ms() - t0;
+    g_bd_src_data = src ? src->data : NULL;
+    g_bd_surface = s->surface; g_bd_pc = s->pc;
+    g_bd_dirty = 0;
+    lv_image_cache_drop(&g_bd_dsc);
+    if(g_np_bd) lv_obj_invalidate(g_np_bd);
+    fprintf(stderr, "m3e np: backdrop built in %.1f ms (%s %dx%d)\n", g_bd_ms, src ? "cover" : "no cover",
+            src ? (int)src->header.w : 0, src ? (int)src->header.h : 0);
+}
+static void bd_tick(lv_timer_t *t){
+    (void)t;
+    if(!g_np_bd || !np_visible()) return;
+    if(!sharp_cover_get()) sharp_cover_request();          /* coalesced: one request per picture */
+    const lv_image_dsc_t *src = np_picture();
+    const m3_scheme_t *s = S();
+    if((src ? src->data : NULL) != g_bd_src_data || s->surface != g_bd_surface || s->pc != g_bd_pc) g_bd_dirty = 1;
+    if(g_bd_dirty) bd_render();
+}
+
+/* ---- the redraw cost: the area LVGL repaints and the time it takes (preview or Debug Mode only) ---- */
+static int dbg_on(void){
+    static int on = -1;
+    if(on < 0) on = getenv("DISKOS_M3E_FRAMETIME") != NULL || debug_mode_active();
+    return on;
+}
+static lv_obj_t *g_np_dbg;
+static struct { double t0, ms, since; long px; int n; } g_rc;
+static int co_up(void);
+static void rc_cb(lv_event_t *e){
+    lv_event_code_t c = lv_event_get_code(e);
+    if(!np_visible() || co_up()) { g_rc.t0 = 0; return; }
+    if(c == LV_EVENT_REFR_START) g_rc.t0 = now_ms();
+    else if(c == LV_EVENT_RENDER_START && g_rc.t0 > 0){
+        lv_display_t *d = lv_event_get_target(e);
+        for(uint32_t i = 0; i < d->inv_p; i++) if(!d->inv_area_joined[i]) g_rc.px += lv_area_get_size(&d->inv_areas[i]);
+        g_rc.n++;
+    } else if(c == LV_EVENT_REFR_READY && g_rc.t0 > 0){
+        g_rc.ms += now_ms() - g_rc.t0; g_rc.t0 = 0;
+        double now = now_ms();
+        if(g_rc.since <= 0) g_rc.since = now;
+        if(now - g_rc.since >= 3000 && g_rc.n){
+            long px = g_rc.px / g_rc.n;
+            fprintf(stderr, "m3e np: %d redraws in %.1f s, %ld px each (%.1f %% of the screen), %.2f ms each; backdrop "
+                    "build %.1f ms\n", g_rc.n, (now - g_rc.since) / 1000, px, px * 100.0 / (NP_W * NP_W), g_rc.ms / g_rc.n,
+                    g_bd_ms);
+            if(g_np_dbg){
+                char b[96]; snprintf(b, sizeof b, "%ld px  %.1f ms  bd %.0f ms", px, g_rc.ms / g_rc.n, g_bd_ms);
+                lv_label_set_text(g_np_dbg, b);
+            }
+            g_rc.px = 0; g_rc.n = 0; g_rc.ms = 0; g_rc.since = now;
+        }
+    }
+}
+static double g_co_rot_ms, g_co_draw_ms; static int g_co_n;
+static void co_refr_cb(lv_event_t *e);
+static void display_hooks(void){
+    static int done;
+    lv_display_t *d = lv_display_get_default();
+    if(done || !d || !dbg_on()) return;
+    done = 1;
+    lv_display_add_event_cb(d, rc_cb, LV_EVENT_REFR_START, NULL);
+    lv_display_add_event_cb(d, rc_cb, LV_EVENT_RENDER_START, NULL);
+    lv_display_add_event_cb(d, rc_cb, LV_EVENT_REFR_READY, NULL);
+    lv_display_add_event_cb(d, co_refr_cb, LV_EVENT_REFR_START, NULL);
+    lv_display_add_event_cb(d, co_refr_cb, LV_EVENT_REFR_READY, NULL);
+}
+static lv_obj_t *dbg_chip(lv_obj_t *parent, int y){   /* the cost readout: a small inverse chip */
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, "");
+    lv_obj_set_style_text_font(l, &diskos_m3e_ui_12, 0);
+    lv_obj_set_style_text_color(l, C(S()->inverse_on_surface), 0);
+    lv_obj_set_style_bg_color(l, C(S()->inverse_surface), 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(l, 10, 0);
+    lv_obj_set_style_pad_hor(l, 8, 0);
+    lv_obj_set_style_pad_ver(l, 3, 0);
+    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    kit_keep(l);
+    return l;
+}
+
+static void np_gone_cb(lv_event_t *e){
+    (void)e;
+    memset(&g_npp, 0, sizeof g_npp);
+    if(g_bd_timer){ lv_timer_delete(g_bd_timer); g_bd_timer = NULL; }
+    lv_image_cache_drop(&g_bd_dsc);
+    free(g_bd_buf); g_bd_buf = NULL; g_bd_src_data = NULL; g_bd_dirty = 1;
+}
+static void chip_paint(lv_obj_t *o){
+    const m3_scheme_t *s = S();
+    lv_obj_set_style_bg_color(o, C(s->surface), 0);
+    lv_obj_set_style_bg_opa(o, 166, 0);                                     /* 65 %: a scrim of its own */
+    lv_obj_set_style_bg_color(o, pressed(s->surface, s->on_surface), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, LV_STATE_PRESSED);
+}
 static void np_paint(void){
     const m3_scheme_t *s = S();
     if(g_np_root) lv_obj_set_style_bg_color(g_np_root, C(s->surface), 0);
     if(g_npp.root){
-        if(g_npp.backdrop) lv_obj_set_style_image_recolor(g_npp.backdrop, C(s->surface), 0);
         lv_obj_set_style_text_color(g_npp.title, C(s->on_surface), 0);
         lv_obj_set_style_text_color(g_npp.artist, C(s->on_sv), 0);
         lv_obj_set_style_text_color(g_npp.album, C(s->on_sv), 0);
         lv_obj_set_style_text_color(g_npp.elapsed, C(s->on_sv), 0);
         lv_obj_set_style_text_color(g_npp.remain, C(s->on_sv), 0);
-        lv_obj_set_style_text_color(g_npp.sep, C(s->outline), 0);
-        lv_obj_set_style_bg_color(g_npp.cover, C(s->schh), 0);
         if(g_npp.beam && lv_obj_get_child_count(g_npp.beam) > 0)
-            lv_obj_set_style_text_color(lv_obj_get_child(g_npp.beam, 0), C(s->on_sv), 0);
-        lv_obj_t *keys[4] = { g_npp.mode, g_npp.fav, g_npp.sleep, g_npp.beam };
-        for(int i = 0; i < 4; i++) if(keys[i]) lv_obj_set_style_bg_color(keys[i], pressed(s->surface, s->on_surface), LV_STATE_PRESSED);
+            lv_obj_set_style_text_color(lv_obj_get_child(g_npp.beam, 0), C(s->on_surface), 0);
+        if(g_npp.mode_one) lv_obj_set_style_text_color(g_npp.mode_one, C(s->on_surface), 0);
+    }
+    for(int i = 0; i < 4; i++) if(g_np_chips[i]) chip_paint(g_np_chips[i]);
+    if(g_np_co_btn){
+        chip_paint(g_np_co_btn);
+        if(lv_obj_get_child_count(g_np_co_btn)) lv_obj_set_style_text_color(lv_obj_get_child(g_np_co_btn, 0), C(s->on_surface), 0);
     }
     if(g_np_ppbg){
         lv_obj_set_style_image_recolor(g_np_ppbg, C(s->pc), 0);
         lv_obj_set_style_image_recolor(g_np_ppbg, pressed(s->pc, s->on_pc), LV_STATE_PRESSED);
     }
-    if(g_np_pp) lv_obj_set_style_text_color(g_np_pp, C(s->on_pc), 0);
+    if(g_np_pp){
+        lv_obj_set_style_text_color(g_np_pp, C(s->on_pc), 0);
+        lv_obj_set_style_bg_color(g_np_pp, C(s->pc), 0);                     /* (transparent: ui.c's accent fill) */
+    }
     lv_obj_t *side[2] = { g_np_prev, g_np_next };
     for(int i = 0; i < 2; i++) if(side[i]){
         lv_obj_set_style_bg_color(side[i], C(s->secc), 0);
@@ -781,31 +1054,70 @@ static void np_paint(void){
         lv_obj_set_style_text_color(side[i], C(s->on_secc), 0);
     }
     if(g_np_ring){
-        lv_obj_set_style_arc_color(g_np_ring, C(s->secc), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(g_np_ring, C(s->outline_v), LV_PART_MAIN);
         lv_obj_set_style_arc_color(g_np_ring, C(s->primary), LV_PART_INDICATOR);
         lv_obj_set_style_bg_color(g_np_ring, C(s->primary), LV_PART_KNOB);
         lv_obj_set_style_border_color(g_np_ring, C(s->surface), LV_PART_KNOB);
     }
+    if(s->surface != g_bd_surface || s->pc != g_bd_pc) g_bd_dirty = 1;
 }
-static void cover_fit(void){
-    if(!g_np_cover) return;
-    lv_obj_set_style_radius(g_np_cover, LV_RADIUS_CIRCLE, 0);
-    if(g_np_cover_img){
-        int32_t w = lv_obj_get_style_width(g_np_cover_img, 0);
-        if(w > 0) lv_image_set_scale(g_np_cover_img, (uint32_t)(256 * NP_COVER / w));
-    }
+/* the four chips on an arc at the top; deg = degrees off the top, clockwise */
+static void chip_place(lv_obj_t *o, int deg){
+    double a = deg * 3.14159265358979 / 180.0;
+    int cx = NP_W / 2 + (int)lround(NP_CHIP_R * sin(a)), cy = NP_W / 2 - (int)lround(NP_CHIP_R * cos(a));
+    lv_obj_set_size(o, NP_CHIP, NP_CHIP);
+    lv_obj_set_align(o, LV_ALIGN_TOP_LEFT);
+    lv_obj_set_pos(o, cx - NP_CHIP / 2, cy - NP_CHIP / 2);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_ext_click_area(o, 4);                                        /* a 48 px target */
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    squish(o);
+    kit_keep(o);
 }
-static void co_np_built(lv_obj_t *root);
+static void chip_icon(lv_obj_t *ic){
+    if(!ic) return;
+    lv_obj_set_style_text_font(ic, &diskos_m3e_icon_20, 0);   /* 20 px: its fallback has the Beam mark */
+    lv_obj_center(ic);
+    ui_glyph_center_ink(ic);
+    kit_keep(ic);
+}
+static void co_btn_cb(lv_event_t *e);
 static void m3e_np(const np_parts_t *p){
     const m3_scheme_t *s = S();
     track(&g_np_root, p->root);
     g_npp = *p;
     lv_obj_add_event_cb(p->root, np_gone_cb, LV_EVENT_DELETE, NULL);
-    /* the blurred cover stays, under the surface at 80 %: the page takes the art's colour, the text stays readable */
-    if(p->backdrop) lv_obj_set_style_image_recolor_opa(p->backdrop, 204, 0);
-    /* the seek ring at the bezel (ui.c's seek band follows the ring's size): a 10 px track, a round handle */
+    display_hooks();
+    /* the backdrop: diskOS's blurred cover gives way to the cover itself, scrim baked in */
+    ui_np_backdrop_enabled(0);
+    if(p->backdrop) lv_obj_add_flag(p->backdrop, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *bd = lv_image_create(p->root);
+    lv_obj_set_size(bd, NP_W, NP_W);
+    lv_obj_set_pos(bd, 0, 0);
+    lv_obj_clear_flag(bd, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_background(bd);
+    kit_isolate(bd);
+    track(&g_np_bd, bd);
+    if(!g_bd_buf) g_bd_buf = malloc((size_t)NP_W * NP_W * 4);
+    if(g_bd_buf){
+        memset(&g_bd_dsc, 0, sizeof g_bd_dsc);
+        g_bd_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        g_bd_dsc.header.cf = LV_COLOR_FORMAT_XRGB8888;     /* opaque: LVGL draws nothing under it */
+        g_bd_dsc.header.w = g_bd_dsc.header.h = NP_W;
+        g_bd_dsc.header.stride = NP_W * 4;
+        g_bd_dsc.data = (const uint8_t *)g_bd_buf;
+        g_bd_dsc.data_size = (uint32_t)NP_W * NP_W * 4;
+        g_bd_dirty = 1;
+        bd_render();                                       /* no cover yet: the tonal surface, never a blank frame */
+        lv_image_set_src(bd, &g_bd_dsc);
+    }
+    if(!g_bd_timer) g_bd_timer = lv_timer_create(bd_tick, 100, NULL);
+    /* the old round cover is not shown (DECORATIVE): the backdrop is the cover */
+    lv_obj_add_flag(p->cover, LV_OBJ_FLAG_HIDDEN);
+    kit_keep(p->cover);
+    /* the seek ring at the bezel: an 8 px track, a round handle with a surface rim */
     lv_obj_t *ring = p->ring;
-    lv_obj_set_size(ring, 340, 340);
+    lv_obj_set_size(ring, NP_RING_D, NP_RING_D);
     lv_obj_center(ring);
     lv_obj_set_style_arc_width(ring, 8, LV_PART_MAIN);
     lv_obj_set_style_arc_width(ring, 8, LV_PART_INDICATOR);
@@ -817,41 +1129,33 @@ static void m3e_np(const np_parts_t *p){
     lv_obj_set_style_border_opa(ring, LV_OPA_COVER, LV_PART_KNOB);
     kit_keep(ring);
     track(&g_np_ring, ring);
-    /* the cover: round, small, at the top */
-    lv_obj_set_size(p->cover, NP_COVER, NP_COVER);
-    lv_obj_align(p->cover, LV_ALIGN_TOP_MID, 0, 20);
-    lv_obj_set_style_bg_color(p->cover, C(s->schh), 0);
-    track(&g_np_cover, p->cover); track(&g_np_cover_img, p->cover_img);
-    kit_keep(p->cover);
-    cover_fit();
-    /* play order and favourite (or the book's sleep timer) either side of it */
-    lv_obj_align(p->mode, LV_ALIGN_TOP_MID, -82, 46);
-    lv_obj_align(p->fav, LV_ALIGN_TOP_MID, 82, 46);
-    lv_obj_align(p->sleep, LV_ALIGN_TOP_MID, 82, 46);
+    /* the chips: play order, favourite (or the book's sleep timer, in the same place), Beam, Cover only */
+    lv_obj_t *chips[4] = { p->mode, p->fav, p->sleep, p->beam };
+    const int deg[4] = { -36, -12, -12, 12 };
+    for(int i = 0; i < 4; i++) if(chips[i]){ chip_place(chips[i], deg[i]); track(&g_np_chips[i], chips[i]); }
     lv_obj_t *icons[3] = { p->mode_icon, p->fav_icon, p->sleep_icon };
-    for(int i = 0; i < 3; i++) if(icons[i]){
-        lv_obj_set_style_text_font(icons[i], &diskos_m3e_icon_24, 0);
-        lv_obj_center(icons[i]);
-    }
-    lv_obj_t *round_keys[4] = { p->mode, p->fav, p->sleep, p->beam };
-    for(int i = 0; i < 4; i++) if(round_keys[i]){
-        lv_obj_set_style_radius(round_keys[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(round_keys[i], pressed(s->surface, s->on_surface), LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(round_keys[i], LV_OPA_COVER, LV_STATE_PRESSED);
-        squish(round_keys[i]);
-        kit_keep(round_keys[i]);
-    }
-    /* text: the title, then the artist; the album line only while beaming (ui.c) */
+    for(int i = 0; i < 3; i++) chip_icon(icons[i]);
+    if(lv_obj_get_child_count(p->beam) > 0) chip_icon(lv_obj_get_child(p->beam, 0));
+    if(p->mode_one){ lv_obj_set_style_text_font(p->mode_one, &diskos_m3e_ui_12, 0); lv_obj_align(p->mode_one, LV_ALIGN_CENTER, 0, 0); kit_keep(p->mode_one); }
+    lv_obj_t *co = lv_button_create(p->root);
+    lv_obj_remove_style_all(co);
+    chip_place(co, 36);
+    lv_obj_t *cg = lv_label_create(co);
+    lv_label_set_text(cg, "\xEE\x80\x99");                             /* U+E019 album: the cover alone, turning */
+    chip_icon(cg);
+    lv_obj_clear_flag(cg, LV_OBJ_FLAG_CLICKABLE);
+    ui_on(co, co_btn_cb, LV_EVENT_CLICKED, NULL, "np.cover_only", UI_DECORATIVE);
+    track(&g_np_co_btn, co);
+    /* text: the title, then the artist; the album line only while beaming (ui.c), in the artist's place */
     lv_obj_set_style_text_font(p->title, &diskos_m3e_title_22, 0);
-    lv_obj_set_style_text_color(p->title, C(s->on_surface), 0);
-    lv_obj_set_width(p->title, 236);
-    lv_obj_align(p->title, LV_ALIGN_TOP_MID, 0, 124);
+    lv_obj_set_width(p->title, 256);
+    lv_obj_align(p->title, LV_ALIGN_TOP_MID, 0, NP_TITLE_Y);
     lv_obj_set_style_text_font(p->artist, &diskos_m3e_ui_16, 0);
-    lv_obj_set_style_text_color(p->artist, C(s->on_sv), 0);
-    lv_obj_set_width(p->artist, 220);
-    lv_obj_align(p->artist, LV_ALIGN_TOP_MID, 0, 154);
-    lv_obj_set_style_text_color(p->album, C(s->on_sv), 0);
-    lv_obj_align(p->album, LV_ALIGN_TOP_MID, 0, 154);
+    lv_obj_set_width(p->artist, 236);
+    lv_obj_align(p->artist, LV_ALIGN_TOP_MID, 0, NP_ARTIST_Y);
+    lv_obj_set_style_text_font(p->album, &diskos_m3e_ui_14, 0);
+    lv_obj_set_width(p->album, 236);
+    lv_obj_align(p->album, LV_ALIGN_TOP_MID, 0, NP_ARTIST_Y + 1);
     lv_obj_add_flag(p->album, LV_OBJ_FLAG_HIDDEN);
     kit_keep(p->title); kit_keep(p->artist); kit_keep(p->album);
     /* transport (roundbar's media page): the play key a primary-container shape, previous / next tonal circles */
@@ -876,9 +1180,10 @@ static void m3e_np(const np_parts_t *p){
     kit_keep(p->pp);
     track(&g_np_pp, p->pp);
     lv_obj_t *side[2] = { p->prev, p->next };
+    const int dx = NP_PP / 2 + NP_KEY_GAP + NP_SIDE / 2;
     for(int i = 0; i < 2; i++){
-        glyph_box(side[i], &diskos_m3e_iconf_32, NP_SIDE);
-        lv_obj_align(side[i], LV_ALIGN_TOP_MID, i ? 98 : -98, NP_KEYS_Y - NP_SIDE / 2);
+        glyph_box(side[i], &diskos_m3e_iconf_28, NP_SIDE);
+        lv_obj_align(side[i], LV_ALIGN_TOP_MID, i ? dx : -dx, NP_KEYS_Y - NP_SIDE / 2);
         lv_obj_set_style_radius(side[i], LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_opa(side[i], LV_OPA_COVER, 0);
         lv_obj_set_ext_click_area(side[i], 6);
@@ -886,20 +1191,23 @@ static void m3e_np(const np_parts_t *p){
         kit_keep(side[i]);
     }
     track(&g_np_prev, p->prev); track(&g_np_next, p->next);
-    /* times in the ring's bottom gap, tabular; Beam under them, on the centre line */
-    lv_obj_t *t[3] = { p->elapsed, p->sep, p->remain };
-    for(int i = 0; i < 3; i++){
+    /* the times under the transport, tabular, either side of the centre line (the separator is DECORATIVE) */
+    lv_obj_t *t[2] = { p->elapsed, p->remain };
+    for(int i = 0; i < 2; i++){
         lv_obj_set_style_text_font(t[i], &diskos_m3e_ui_14, 0);
-        lv_obj_set_style_text_color(t[i], C(i == 1 ? s->outline : s->on_sv), 0);
-        lv_obj_set_y(t[i], 280);
+        lv_obj_set_width(t[i], 80);
+        lv_obj_set_style_text_align(t[i], i ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_align(t[i], LV_ALIGN_TOP_MID, i ? 52 : -52, NP_TIMES_Y);
         kit_keep(t[i]);
     }
-    lv_obj_align(p->beam, LV_ALIGN_TOP_MID, 0, 300);
-    if(lv_obj_get_child_count(p->beam) > 0) lv_obj_set_style_text_color(lv_obj_get_child(p->beam, 0), C(s->on_sv), 0);
+    lv_obj_add_flag(p->sep, LV_OBJ_FLAG_HIDDEN);
+    kit_keep(p->sep);
     for(int i = 0; i < 2; i++) if(p->dots[i]) lv_obj_add_flag(p->dots[i], LV_OBJ_FLAG_HIDDEN);   /* DECORATIVE */
+    if(dbg_on()) g_np_dbg = dbg_chip(p->root, 128);
+    (void)s;
     g_np_playing = -1;
     np_paint();
-    co_np_built(p->root);
+    sharp_cover_request();
 }
 static void scale_exec(void *o, int32_t v){ lv_obj_set_style_transform_scale(o, v, 0); }
 static void co_play_state(int playing);
@@ -923,15 +1231,21 @@ static void m3e_np_state(int playing, int have_track){
 }
 static void co_source_changed(void);
 static void m3e_cover(lv_obj_t *cover, lv_obj_t *note, int show, int loading){
+    (void)show; (void)loading;
     if(!cover || !note) return;
+    if(cover == g_npp.cover){                               /* Now Playing: the backdrop follows the picture */
+        lv_obj_add_flag(note, LV_OBJ_FLAG_HIDDEN);
+        g_bd_dirty = 1;
+        if(np_visible()) bd_tick(NULL);
+        co_source_changed();
+        return;
+    }
     const m3_scheme_t *s = S();
     lv_obj_set_style_bg_color(cover, C(s->schh), 0);
     lv_label_set_text(note, loading ? LV_SYMBOL_REFRESH : LV_SYMBOL_AUDIO);
     lv_obj_set_style_text_font(note, &diskos_m3e_icon_28, 0);
     lv_obj_set_style_text_color(note, C(s->on_sv), 0);
     if(show){ lv_obj_center(note); ui_glyph_center_ink(note); }
-    if(cover == g_np_cover) cover_fit();
-    co_source_changed();
 }
 
 /* ================================================================ Quick Settings */
@@ -1028,41 +1342,30 @@ static void m3e_accent_picker(void){
 }
 
 /* ================================================================ Cover only */
-/* Now Playing as the cover alone: a disc of art that turns while the music plays. The picture is the shared sharp
- * cover (360 px) or the 148 px RAM cover until it lands; each frame is rotated into an opaque buffer by a fixed-point
- * bilinear loop over the disc (saver.c's vinyl does the same and measured about 6 ms on the Disc), so LVGL draws only
- * that one opaque image. 15 frames a second; the speed eases to its target, so a pause coasts to a stop and play
- * winds back up. Static with Animations off. A tap shows the controls; they fade back out after a few idle seconds. */
+/* The chip at the top right puts the whole page away and leaves the cover alone: a disc of art filling the glass that
+ * turns while the music plays. A tap on it brings the page back, and the page stays. Both ways fade (the kit's
+ * curves; instant with Animations off). The choice lasts until it is changed (not kept across restarts).
+ * The picture is the shared sharp cover (360 px) or the 148 px RAM cover until it lands; each frame is rotated into an
+ * opaque buffer by a fixed-point bilinear loop over the disc (saver.c's vinyl does the same and measured about 6 ms on
+ * the Disc), so LVGL draws only that one opaque image. 15 frames a second; the speed eases to its target, so a pause
+ * coasts to a stop and play winds back up. Static with Animations off. */
 #define CO_W        360
 #define CO_R        172                 /* the disc's radius: nearly full-bleed, the bezel keeps a sliver */
 #define CO_FPS_MS   66
 #define CO_TURN_S   24                  /* one turn every 24 s while playing */
-#define CO_IDLE_MS  4000
-static int g_co_on = -1;                /* cfg m3_cover_only */
 static lv_obj_t *g_co_img, *g_co_fps;
 static uint32_t *g_co_buf;
 static lv_image_dsc_t g_co_dsc;
 static lv_timer_t *g_co_timer;
 static float g_co_angle, g_co_speed, g_co_target;   /* degrees, degrees per frame */
-static int g_co_shown;                  /* the cover view is up (controls hidden) */
-static const lv_image_dsc_t *g_co_src;  /* the picture the frame came from */
+static int g_co_shown;                  /* the cover view is up (the page put away) */
+static const void *g_co_src;            /* the pixels the frame came from */
 static int g_co_dirty = 1;
-static double g_co_rot_ms, g_co_draw_ms; static int g_co_n;
 
-static int co_enabled(void){ if(g_co_on < 0) g_co_on = cfg_get_int("m3_cover_only", 0) ? 1 : 0; return g_co_on; }
-static int co_np_visible(void){ return g_np_root && screen_current() == SCR_NOWPLAYING; }
-static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+static int co_up(void){ return g_co_img && g_co_shown; }
 static const lv_image_dsc_t *co_source(void){
-    const lv_image_dsc_t *s = sharp_cover_get();
-    if(s && s->data && s->header.w == s->header.h && s->header.cf == LV_COLOR_FORMAT_ARGB8888) return s;
-    const lv_image_dsc_t *small = ui_current_cover_dsc();
-    if(small && small->data && small->header.w == small->header.h && small->header.cf == LV_COLOR_FORMAT_ARGB8888) return small;
-    return NULL;
-}
-static inline uint32_t co_lerp(uint32_t a, uint32_t b, uint32_t w){   /* per channel, w in 0..256 */
-    uint32_t rb = (((a & 0x00FF00FFu) * (256 - w) + (b & 0x00FF00FFu) * w) >> 8) & 0x00FF00FFu;
-    uint32_t ag = ((((a >> 8) & 0x00FF00FFu) * (256 - w) + ((b >> 8) & 0x00FF00FFu) * w)) & 0xFF00FF00u;
-    return rb | ag;
+    const lv_image_dsc_t *s = np_picture();
+    return s && s->header.w == s->header.h ? s : NULL;
 }
 /* one frame: the source turned by `deg`, scaled onto the disc, the surface outside, the rim anti-aliased */
 __attribute__((optimize("O2")))
@@ -1070,7 +1373,7 @@ static void co_render(float deg){
     if(!g_co_buf) return;
     uint32_t bgc = S()->surface | 0xFF000000u;
     const lv_image_dsc_t *src = co_source();
-    g_co_src = src;
+    g_co_src = src ? src->data : NULL;
     static struct { int16_t x0, x1; uint8_t a0, a1; } rows[CO_W];
     static int ready;
     if(!ready){
@@ -1096,7 +1399,7 @@ static void co_render(float deg){
         if(x1 <= x0){ for(int x = 0; x < CO_W; x++) o[x] = bgc; continue; }
         for(int x = 0; x < x0; x++) o[x] = bgc;
         for(int x = x1; x < CO_W; x++) o[x] = bgc;
-        if(!sp){ for(int x = x0; x < x1; x++) o[x] = S()->schh | 0xFF000000u; continue; }
+        if(!sp){ for(int x = x0; x < x1; x++) o[x] = S()->pc | 0xFF000000u; continue; }
         int32_t dy = y - half;
         int32_t u = (x0 - half) * c + dy * sn + sh, v = -(x0 - half) * sn + dy * c + sh;
         for(int x = x0; x < x1; x++, u += c, v -= sn){
@@ -1121,11 +1424,6 @@ static void co_render(float deg){
     if(g_co_img) lv_obj_invalidate(g_co_img);
     g_co_dirty = 0;
 }
-static void co_free(void){
-    if(g_co_img) lv_image_set_src(g_co_img, NULL);
-    lv_image_cache_drop(&g_co_dsc);
-    free(g_co_buf); g_co_buf = NULL;
-}
 static int co_alloc(void){
     if(g_co_buf) return 1;
     g_co_buf = malloc((size_t)CO_W * CO_W * 4);
@@ -1140,18 +1438,19 @@ static int co_alloc(void){
     g_co_dirty = 1;
     return 1;
 }
-/* the cost, for the preview's screenshots and the log: rotation and LVGL's own redraw, per frame */
+/* the cost, for the preview's debug screenshot and the log: rotation and LVGL's own redraw, per frame */
 static double g_refr_t0;
 static void co_refr_cb(lv_event_t *e){
-    if(!g_co_shown || !g_co_timer) return;
+    if(!co_up() || !g_co_timer) return;
     if(lv_event_get_code(e) == LV_EVENT_REFR_START) g_refr_t0 = now_ms();
     else if(g_refr_t0 > 0){ g_co_draw_ms += now_ms() - g_refr_t0; g_refr_t0 = 0; }
 }
 static void co_tick(lv_timer_t *t){
     (void)t;
-    if(!g_co_img || !g_co_shown || !co_np_visible()){ return; }
+    if(!co_up() || !np_visible()) return;
     if(!g_co_buf && !co_alloc()) return;
-    if(co_source() != g_co_src) g_co_dirty = 1;
+    const lv_image_dsc_t *src = co_source();
+    if((src ? src->data : NULL) != g_co_src) g_co_dirty = 1;
     if(anim_on()){
         g_co_speed += (g_co_target - g_co_speed) * 0.1f;       /* ease toward the target: a coast, a wind-up */
         if(fabsf(g_co_speed - g_co_target) < 0.002f) g_co_speed = g_co_target;
@@ -1166,42 +1465,31 @@ static void co_tick(lv_timer_t *t){
         g_co_rot_ms = g_co_draw_ms = 0; g_co_n = 0;
     }
 }
-static void co_idle_tick(lv_timer_t *t){
-    (void)t;
-    if(!g_co_img || g_co_shown || !co_enabled() || !co_np_visible()) return;
-    if(lv_display_get_inactive_time(NULL) < CO_IDLE_MS || ui_np_overlay_active()) return;
-    g_co_shown = 1;                                            /* the controls fade back under the cover */
-    lv_obj_remove_flag(g_co_img, LV_OBJ_FLAG_HIDDEN);
-    g_co_dirty = 1; co_tick(NULL);
-    fade(g_co_img, 1, NULL);
-}
-static void co_hidden_cb(lv_anim_t *a){
-    if(a && a->var == g_co_img && !g_co_shown && g_co_img) lv_obj_add_flag(g_co_img, LV_OBJ_FLAG_HIDDEN);
-    else if(!a && g_co_img && !g_co_shown) lv_obj_add_flag(g_co_img, LV_OBJ_FLAG_HIDDEN);
-}
-static void co_tap_cb(lv_event_t *e){
-    (void)e;
-    if(!g_co_img || !g_co_shown) return;
-    g_co_shown = 0;                                            /* show the controls */
-    lv_display_trigger_activity(NULL);
-    fade(g_co_img, 0, co_hidden_cb);
-}
 static void co_delete_cb(lv_event_t *e){
     (void)e;
-    co_free();
+    lv_image_cache_drop(&g_co_dsc);
+    free(g_co_buf); g_co_buf = NULL;
     g_co_img = NULL; g_co_fps = NULL; g_co_shown = 0;
     if(g_co_timer){ lv_timer_delete(g_co_timer); g_co_timer = NULL; }
 }
-static void co_np_built(lv_obj_t *root){
-    if(!co_enabled()) return;
-    static int refr_hooked;
-    if(!refr_hooked && lv_display_get_default()){
-        lv_display_add_event_cb(lv_display_get_default(), co_refr_cb, LV_EVENT_REFR_START, NULL);
-        lv_display_add_event_cb(lv_display_get_default(), co_refr_cb, LV_EVENT_REFR_READY, NULL);
-        refr_hooked = 1;
-    }
-    lv_obj_t *img = lv_image_create(root);
+static void co_gone_cb(lv_anim_t *a){   /* faded out: the view and its buffer go */
+    (void)a;
+    if(g_co_img && !g_co_shown) lv_obj_delete_async(g_co_img);
+}
+static void co_tap_cb(lv_event_t *e){
+    (void)e;
+    if(!co_up()) return;
+    g_co_shown = 0;                                            /* the page comes back, and stays */
+    lv_display_trigger_activity(NULL);
+    lv_obj_remove_flag(g_co_img, LV_OBJ_FLAG_CLICKABLE);
+    fade(g_co_img, 0, co_gone_cb);
+}
+static void co_open(void){
+    if(!g_np_ring || g_co_img) return;
+    /* in the page's own parent (ui.c moves the local page under one container for AirPlay receiving) */
+    lv_obj_t *img = lv_image_create(lv_obj_get_parent(g_np_ring));
     lv_obj_set_size(img, CO_W, CO_W);
+    lv_obj_set_align(img, LV_ALIGN_TOP_LEFT);
     lv_obj_set_pos(img, 0, 0);
     lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
@@ -1209,100 +1497,56 @@ static void co_np_built(lv_obj_t *root){
     lv_obj_add_event_cb(img, co_delete_cb, LV_EVENT_DELETE, NULL);
     kit_isolate(img);
     g_co_img = img;
-    if(co_alloc()) lv_image_set_src(img, &g_co_dsc);
-    if(getenv("DISKOS_M3E_FRAMETIME")){                        /* the preview's cost readout, on the screenshot */
-        g_co_fps = lv_label_create(img);
-        lv_label_set_text(g_co_fps, "");
-        lv_obj_set_style_text_font(g_co_fps, &diskos_m3e_ui_14, 0);
-        lv_obj_set_style_text_color(g_co_fps, C(S()->inverse_on_surface), 0);
-        lv_obj_set_style_bg_color(g_co_fps, C(S()->inverse_surface), 0);
-        lv_obj_set_style_bg_opa(g_co_fps, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(g_co_fps, 12, 0);
-        lv_obj_set_style_pad_hor(g_co_fps, 10, 0);
-        lv_obj_set_style_pad_ver(g_co_fps, 4, 0);
-        lv_obj_align(g_co_fps, LV_ALIGN_BOTTOM_MID, 0, -28);
-    }
     g_co_shown = 1;
     g_co_dirty = 1;
-    if(!g_co_timer){
-        g_co_timer = lv_timer_create(co_tick, CO_FPS_MS, NULL);
-        lv_timer_t *idle = lv_timer_create(co_idle_tick, 500, NULL);
-        (void)idle;
-    }
+    g_co_speed = g_co_target;                                  /* already turning if the music plays */
+    if(co_alloc()){ co_render(g_co_angle); lv_image_set_src(img, &g_co_dsc); }
+    if(dbg_on()) g_co_fps = dbg_chip(img, 300);
+    if(!g_co_timer) g_co_timer = lv_timer_create(co_tick, CO_FPS_MS, NULL);
+    lv_obj_set_style_opa(img, anim_on() ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+    fade(img, 1, NULL);
     sharp_cover_request();
 }
+static void co_btn_cb(lv_event_t *e){ (void)e; co_open(); }
 static void co_play_state(int playing){
     g_co_target = playing ? 360.f * CO_FPS_MS / (CO_TURN_S * 1000.f) : 0.f;
 }
-static void co_source_changed(void){
-    g_co_dirty = 1;
-    if(co_enabled()) sharp_cover_request();
-}
+static void co_source_changed(void){ g_co_dirty = 1; }
 static int m3e_np_cover_hit(int x, int y){
     (void)x; (void)y;
-    return g_co_img && g_co_shown && !lv_obj_has_flag(g_co_img, LV_OBJ_FLAG_HIDDEN) && co_np_visible();
+    return co_up() && np_visible();
 }
-static int m3e_keep_sharp(void){ return co_enabled() && g_co_img != NULL; }
-
-/* the Options row: "Cover only", a switch; the choice is remembered */
-static void co_row_cb(lv_event_t *e){
-    lv_obj_t *row = lv_event_get_current_target(e);
-    int on = !co_enabled();
-    cfg_set_int("m3_cover_only", on);
-    g_co_on = on;
-    lv_obj_t *sw = lv_obj_get_child(row, 1);
-    if(sw){ if(on) lv_obj_add_state(sw, LV_STATE_CHECKED); else lv_obj_remove_state(sw, LV_STATE_CHECKED); }
-    if(g_np_root){
-        if(on && !g_co_img) co_np_built(g_np_root);
-        else if(!on && g_co_img){ lv_obj_delete(g_co_img); }
-    }
-    screen_back();                                             /* back to Now Playing, which shows the change */
-}
-static void m3e_np_menu(lv_obj_t *list){
-    if(!list || ui_receiver_active()) return;
-    lv_obj_t *row = lv_button_create(list);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, 268, 52);
-    lv_obj_set_style_bg_color(row, TC(SURFACE), 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    ui_on(row, co_row_cb, LV_EVENT_CLICKED, NULL, "np.cover_only", UI_DECORATIVE);
-    lv_obj_t *l = lv_label_create(row);
-    lv_label_set_text(l, "Cover only");
-    lv_obj_set_pos(l, 16, 16);
-    lv_obj_set_style_text_font(l, TF(USER_16), 0);
-    lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
-    lv_obj_t *sw = lv_switch_create(row);
-    theme_settings_switch(sw);
-    lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -12, 0);
-    lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);              /* the row is the target */
-    if(co_enabled()) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    /* after "Full-screen Art", its sibling */
-    for(uint32_t i = 0; i < lv_obj_get_child_count(list); i++){
-        lv_obj_t *r = lv_obj_get_child(list, (int32_t)i), *t = lv_obj_get_child_count(r) ? lv_obj_get_child(r, 0) : NULL;
-        if(t && lv_obj_check_type(t, &lv_label_class) && !strcmp(lv_label_get_text(t), tr("Full-screen Art"))){
-            lv_obj_move_to_index(row, (int32_t)i + 1);
-            break;
-        }
-    }
-}
+static int m3e_keep_sharp(void){ return g_np_root != NULL; }   /* the backdrop and the cover view show it */
 
 /* ================================================================ the album colour */
+/* diskOS's album accent reaches every theme (ui.c apply_accent paints the ring, the play key, the heart and the play
+ * order with it). Here it only ever counts with "From the cover": then the whole scheme follows the art. With a seed
+ * the accent ui.c hands over is already the seed's primary (theme_accent_from_rgb), and np_paint repaints every
+ * Now Playing colour from the seed's scheme anyway, so no album colour can stay on screen. */
 static void m3e_accent(lv_color_t accent){
     (void)accent;
-    if(seed_idx() != SEED_COVER) return;
-    uint32_t seed = g_cover_seed;
-    theme_palette_follow(seed);
-    scheme_refresh();
-    if(cfg_get_int("m3_cover_last", -1) != (int)seed) cfg_set_int("m3_cover_last", (int)seed);
-    home_paint();
+    if(seed_idx() == SEED_COVER){
+        uint32_t seed = g_cover_seed;
+        theme_palette_follow(seed);
+        scheme_refresh();
+        if(cfg_get_int("m3_cover_last", -1) != (int)seed) cfg_set_int("m3_cover_last", (int)seed);
+        home_paint();
+    }
     np_paint();
+    if(g_npp.fav_icon && g_npp.fav && !lv_obj_has_flag(g_npp.fav, LV_OBJ_FLAG_HIDDEN)){
+        uint32_t c = lv_color_to_u32(lv_obj_get_style_text_color(g_npp.fav_icon, 0)) & 0xFFFFFFu;
+        if(c == (lv_color_to_u32(accent) & 0xFFFFFFu)) lv_obj_set_style_text_color(g_npp.fav_icon, C(S()->primary), 0);
+    }
+    if(g_npp.mode_icon){
+        uint32_t c = lv_color_to_u32(lv_obj_get_style_text_color(g_npp.mode_icon, 0)) & 0xFFFFFFu;
+        if(c == (lv_color_to_u32(accent) & 0xFFFFFFu)) lv_obj_set_style_text_color(g_npp.mode_icon, C(S()->primary), 0);
+    }
     g_co_dirty = 1;
 }
 
 const theme_kit_t theme_kit_m3e = {
     .id = "m3e", .header = m3e_header, .style = m3e_style, .home = m3e_home, .home_progress = m3e_home_progress,
     .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile,
-    .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast, .np_menu = m3e_np_menu,
+    .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast,
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
 };

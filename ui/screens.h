@@ -139,6 +139,7 @@ void wifi_power_set(int on);  /* the one power path: the page switch and the Set
 int  wifi_power_pending(void); /* a start from wifi_power_set is still waiting for the radio */
 void lastfm_open(void);                   /* Settings -> Last.fm (SCR_LASTFM) */
 void debug_open(void);                     /* Settings -> Device -> Debug Mode (SCR_DEBUG) */
+int  debug_mode_active(void);              /* Debug Mode is on (developer readouts may show) */
 void debug_create(lv_obj_t *root);
 void lastfm_create(lv_obj_t *parent);
 void wifi_init_intent(void);   /* seed wifi_on intent from stock WIFI_STATUS (first run only) */
