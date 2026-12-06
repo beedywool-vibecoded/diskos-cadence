@@ -243,6 +243,7 @@ int sys_parse_tag(const char *json, char *out, size_t n){
 }
 #define FETCH_CAP (96 * 1024)
 int sys_fetch_latest(char *tag, size_t n){
+    if(!DISKOS_OTA_REPO[0]) return -1;                       /* system.h: no update source in this build */
     int pfd[2];
     if(pipe(pfd) != 0) return -1;
     pid_t p = fork();
@@ -776,6 +777,7 @@ void system_check_update_open(int v){
         settings_restart_prompt(n);
         return;
     }
+    if(!DISKOS_OTA_REPO[0]){ modal_simple("diskOS updates", "This build has no update source yet. Update it with the installer."); return; }   /* system.h */
     if(ota_wifi_down(&OTA_DEV)){ modal_simple("Check failed", "Wi-Fi is not connected. Connect to Wi-Fi and try again."); return; }
     if(atomic_load(&g_chk.state) != 0){
         if(g_check.origin == CHECK_AUTO && !g_check.drop){

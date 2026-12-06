@@ -307,6 +307,7 @@ int ota_fetch_release(const ota_paths_t *p, char *tag, size_t n, int *has_bundle
 
 int ota_fetch_release_cancel(const ota_paths_t *p, char *tag, size_t n, int *has_bundle, const _Atomic int *cancel){
     if(has_bundle) *has_bundle = 0;
+    if(!DISKOS_OTA_REPO[0]) return -1;                       /* system.h: no update source in this build */
     if(atomic_flag_test_and_set(&fetch_busy)) return -1;
     pthread_once(&fetch_reaper_once, fetch_reaper_init);
     if(!fetch_reaper_ok || atomic_load(&fetch_deferred)){
@@ -601,6 +602,7 @@ static int sha_rejected(int ufd, const char *sha){
 int ota_stage(const ota_paths_t *p, const char *running, const char *tag, ota_prog_t *pg){
     char kep[16], uep[16], path[300];
     atomic_store(&pg->done, 0); atomic_store(&pg->total, 0); atomic_store(&pg->phase, 1); pg->need_free = 0; pg->version[0] = 0;
+    if(!DISKOS_OTA_REPO[0]) return OTA_E_UNSUPPORTED;        /* system.h: no update source in this build */
 
     if(!ota_supported(p)) return OTA_E_UNSUPPORTED;
     if(read_epochs(p, kep, uep, sizeof kep) != 0) return OTA_E_UNSUPPORTED;

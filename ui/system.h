@@ -11,11 +11,14 @@
 #include <sys/types.h>
 
 #define SYS_UPDATE_PRODUCT   "SNOWSKY_DISC"
-/* Where diskOS looks for its own updates. Release builds use the public repo. A device-qualification build (never
- * shipped) may point at a test repo with EXTRA_CFLAGS -DDISKOS_OTA_REPO=\"owner/repo\", or at a GitHub-compatible
- * server (e.g. Forgejo) by overriding both SYS_GITHUB_LATEST and SYS_GITHUB_DOWNLOAD. */
+/* Where diskOS looks for its own updates. Upstream's release builds use b0hemia/diskos; this fork never asks upstream
+ * (its builds would replace this UI, and they are signed with upstream's key), and has no update source of its own
+ * yet: with DISKOS_OTA_REPO empty the lookup and the download refuse before any network call (ota.c, system.c), so
+ * "Update diskOS" says so and automatic checks find nothing. A build with its own source sets
+ * EXTRA_CFLAGS -DDISKOS_OTA_REPO=\"owner/repo\" (and may also point at a GitHub-compatible server, e.g. Forgejo, by
+ * overriding SYS_GITHUB_LATEST and SYS_GITHUB_DOWNLOAD). */
 #ifndef DISKOS_OTA_REPO
-#define DISKOS_OTA_REPO      "b0hemia/diskos"
+#define DISKOS_OTA_REPO      ""
 #endif
 #ifndef SYS_GITHUB_LATEST
 #define SYS_GITHUB_LATEST    "https://api.github.com/repos/" DISKOS_OTA_REPO "/releases/latest"
