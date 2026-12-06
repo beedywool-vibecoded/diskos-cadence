@@ -3,6 +3,7 @@
 #include <mbedtls/ssl_ciphersuites.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -13,6 +14,8 @@ struct remote_tls {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     mbedtls_ctr_drbg_context rng;
+    mbedtls_x509_crt ca;
+    int verify;
     remote_tls_hooks hooks;
     int fd, error, ready;
     int closing, pending_write;
@@ -84,6 +87,8 @@ static int result(remote_tls *s, int r)
         return s->error = RT_CLOSED;
     if (r == MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED)
         return s->error = RT_ENTROPY;
+    if (s->verify && (r == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED || r == MBEDTLS_ERR_SSL_BAD_CERTIFICATE))
+        return s->error = RT_VERIFY;
     if (r < 0) return s->error = RT_PROTOCOL;
     return r;
 }
@@ -93,6 +98,7 @@ void remote_tls_free(remote_tls *s)
     mbedtls_ssl_free(&s->ssl);
     mbedtls_ssl_config_free(&s->conf);
     mbedtls_ctr_drbg_free(&s->rng);
+    mbedtls_x509_crt_free(&s->ca);
     free(s);
 }
 int remote_tls_open(remote_tls **out, int fd, enum remote_tls_policy policy,
@@ -110,6 +116,7 @@ int remote_tls_open(remote_tls **out, int fd, enum remote_tls_policy policy,
     mbedtls_ssl_init(&s->ssl);
     mbedtls_ssl_config_init(&s->conf);
     mbedtls_ctr_drbg_init(&s->rng);
+    mbedtls_x509_crt_init(&s->ca);
     r = gate(s);
     if (!r) r = mbedtls_ctr_drbg_seed(&s->rng, entropy, s, NULL, 0);
     if (!r) r = mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_CLIENT,
@@ -136,6 +143,56 @@ int remote_tls_open(remote_tls **out, int fd, enum remote_tls_policy policy,
     }
     if (r || gate(s)) {
         r = s->error ? s->error : (r == MBEDTLS_ERR_SSL_ALLOC_FAILED ? RT_MEMORY : RT_PROTOCOL);
+        remote_tls_free(s);
+        return r;
+    }
+    mbedtls_ssl_set_bio(&s->ssl, s, tx, rx, NULL);
+    *out = s;
+    return RT_OK;
+}
+int remote_tls_open_https(remote_tls **out, int fd, const char *host,
+                          const unsigned char *const *ca_der, const size_t *ca_len, int nca,
+                          const remote_tls_hooks *hooks, int64_t deadline)
+{
+    remote_tls *s;
+    int r, loaded = 0;
+    if(!out) return RT_ARGUMENT;
+    *out = NULL;
+    if(fd < 0 || !host || !*host || !ca_der || !ca_len || nca <= 0) return RT_ARGUMENT;
+    s = calloc(1, sizeof(*s));
+    if(!s) return RT_MEMORY;
+    s->fd = fd; s->deadline = deadline; s->verify = 1;
+    if(hooks) s->hooks = *hooks;
+    mbedtls_ssl_init(&s->ssl);
+    mbedtls_ssl_config_init(&s->conf);
+    mbedtls_ctr_drbg_init(&s->rng);
+    mbedtls_x509_crt_init(&s->ca);
+    for(int i = 0; i < nca; i++)
+        if(ca_der[i] && ca_len[i] && mbedtls_x509_crt_parse_der(&s->ca, ca_der[i], ca_len[i]) == 0) loaded++;
+    r = loaded ? gate(s) : RT_ARGUMENT;
+    if(!r) r = mbedtls_ctr_drbg_seed(&s->rng, entropy, s, NULL, 0);
+    if(!r) r = mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_CLIENT,
+                                           MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+    if(!r) {
+        mbedtls_ssl_conf_min_tls_version(&s->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_max_tls_version(&s->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&s->conf, &s->ca, NULL);
+        static const int suites[] = {
+            MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 0
+        };
+        mbedtls_ssl_conf_ciphersuites(&s->conf, suites);
+        mbedtls_ssl_conf_rng(&s->conf, mbedtls_ctr_drbg_random, &s->rng);
+        r = mbedtls_ssl_setup(&s->ssl, &s->conf);
+    }
+    if(!r) r = mbedtls_ssl_set_hostname(&s->ssl, host);   /* SNI and the name check */
+    if(r || gate(s)) {
+        r = r == RT_ARGUMENT ? RT_ARGUMENT : s->error ? s->error : (r == MBEDTLS_ERR_SSL_ALLOC_FAILED ? RT_MEMORY : RT_PROTOCOL);
         remote_tls_free(s);
         return r;
     }

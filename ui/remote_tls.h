@@ -34,6 +34,13 @@ int remote_tls_open(remote_tls **out, int fd, enum remote_tls_policy policy,
  * buffer alive and unchanged until close finishes. Once closing starts,
  * only close/free are valid. Repeated completed close returns RT_CLOSED.
  * free always releases state, even after cancellation or failed handshake. */
+/* HTTPS client (the Cadence client): TLS 1.2, the same AEAD suites, SNI = host, and the server's chain is VERIFIED
+ * against the given DER roots (dates are not checked: MBEDTLS_HAVE_TIME_DATE is off). A failed check makes the
+ * handshake return RT_VERIFY. */
+enum { RT_VERIFY = -11 };
+int remote_tls_open_https(remote_tls **out, int fd, const char *host,
+                          const unsigned char *const *ca_der, const size_t *ca_len, int nca,
+                          const remote_tls_hooks *hooks, int64_t deadline);
 int remote_tls_handshake(remote_tls *, int64_t deadline);
 int remote_tls_read(remote_tls *, void *, size_t, int64_t deadline);
 int remote_tls_write(remote_tls *, const void *, size_t, int64_t deadline);
