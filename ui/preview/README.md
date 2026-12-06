@@ -18,10 +18,13 @@ DISKOS_PREVIEW_CONF="theme_preset=1" make -C ui preview-shots ...   # any diskos
 The theme is the `theme_preset` key: 0 is the default (halo), 8 is Material (the owner's kit design rules,
 `theme_kit_m3e.c`); add `theme_variant=1` for the light palette. Separate several keys with `;`
 (`DISKOS_PREVIEW_CONF="theme_preset=8;m3_seed=10"`). Material's own keys: `m3_seed` (0 to 9 = the kit's seeds Violet,
-Teal, Blue, Rose, Green, Orange, Red, Indigo, Olive, Slate; 2 = Blue, the default; 10 = from the cover) and
-`m3_cover_only=1` (Now Playing as the turning cover alone). `DISKOS_M3E_FRAMETIME=1` shows the cover view's cost per
-frame (rotation + LVGL's redraw, ms) on the screen; it is also logged every 3 s. Keys given this way stay in the
-sandbox's `diskos.conf` until changed. `docs/assets/m3e/` has screenshots made this way.
+Teal, Blue, Rose, Green, Orange, Red, Indigo, Olive, Slate; 2 = Blue, the default; 10 = from the cover). Cover only
+is the chip at the top right of Now Playing (`DISKOS_PREVIEW_INPUT="3000 tap 253 80"`; a tap on the cover brings the
+page back). `DISKOS_M3E_FRAMETIME=1` (or Debug Mode on the Disc) shows a small cost chip: on Now Playing the area LVGL
+repaints per redraw (px), its time and the backdrop's build time; in Cover only the rotation and redraw per frame. Both
+are also logged every 3 s (`m3e np:` / `m3e cover-only:` in the boot log). Keys given this way stay in the sandbox's
+`diskos.conf` until changed. `docs/assets/m3e/` has screenshots made this way (`DISKOS_PREVIEW_TRACK=8` is the long
+title, `9` the song without a cover).
 
 | Input | Disc |
 |---|---|
@@ -52,7 +55,7 @@ The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
   files inside the sandbox can be executed, `system()`/`popen()` start nothing, sockets are refused (no Wi-Fi, weather,
   Cast or AirPlay traffic), `kill()` reaches only the preview's own children, and mount/reboot/clock changes are refused.
   The preview never touches `/dev`, `/sys`, `/usr/data` or USB devices on the PC.
-- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and eight short silent songs (FLAC and MP3)
+- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and ten short silent songs (FLAC and MP3, one without a cover, one with a long title)
   with generated covers, all made locally. The UI's own scanner indexes them into `song.db`, and the preview build of
   `diskos-artdec` decodes their covers, as on the Disc.
 - `fake_sh.c` is the sandbox's `/bin/sh`: it runs nothing and only answers the boot check on the player's

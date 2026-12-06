@@ -6,7 +6,7 @@
     python3 mksandbox.py <root>
 
 <root> becomes the UI's "/" (preview/host_shim.c). It gets:
-  tmp/sdcard/Music/...   eight short silent songs (FLAC and MP3) with real tags and an embedded cover each,
+  tmp/sdcard/Music/...   ten short silent songs (FLAC and MP3) with real tags and an embedded cover (all but one),
                          generated here (ffmpeg for the audio, Pillow for the covers): no copyrighted material
   preview/songs.tsv      the same songs for preview/fake_player.c (path, title, artist, album, ms, id)
   etc/product_version/version.in, proc/mounts, proc/asound/..., sys/class/... : a V2.57 Disc with the card mounted
@@ -20,50 +20,81 @@ import subprocess
 import sys
 
 SONGS = [
-    # title, artist, album, seconds, hue (0..1 for the generated cover), format
-    ('Neon Tides', 'Aurora Fields', 'Lumen', 214, 0.03, 'flac'),
-    ('Glass Harbour', 'Aurora Fields', 'Lumen', 187, 0.03, 'flac'),
-    ('Slow Comet', 'Aurora Fields', 'Lumen', 243, 0.03, 'flac'),
-    ('Paper Moons', 'The Quiet Arcs', 'Orbit Lines', 201, 0.52, 'mp3'),
-    ('Satellite Hearts', 'The Quiet Arcs', 'Orbit Lines', 176, 0.52, 'mp3'),
-    ('Velvet Static', 'Mira Sol', 'Saltwater Radio', 229, 0.78, 'flac'),
-    ('Low Tide Lanterns', 'Mira Sol', 'Saltwater Radio', 192, 0.78, 'flac'),
-    ('Fern & Ember', 'Kestrel Bloom', 'Greenhouse', 205, 0.30, 'mp3'),
+    # title, artist, album, seconds, cover style (None = no cover), format
+    ('Neon Tides', 'Aurora Fields', 'Lumen', 214, 'sunset', 'flac'),
+    ('Glass Harbour', 'Aurora Fields', 'Lumen', 187, 'sunset', 'flac'),
+    ('Slow Comet', 'Aurora Fields', 'Lumen', 243, 'sunset', 'flac'),
+    ('Paper Moons', 'The Quiet Arcs', 'Orbit Lines', 201, 'bands', 'mp3'),
+    ('Satellite Hearts', 'The Quiet Arcs', 'Orbit Lines', 176, 'bands', 'mp3'),
+    ('Velvet Static', 'Mira Sol', 'Saltwater Radio', 229, 'waves', 'flac'),
+    ('Low Tide Lanterns', 'Mira Sol', 'Saltwater Radio', 192, 'waves', 'flac'),
+    ('Fern & Ember', 'Kestrel Bloom', 'Greenhouse', 205, 'tiles', 'mp3'),
+    # the screenshots' edge cases: a title too long for one line, and a song without a cover
+    ('Somewhere Between the Lighthouse and the Long Way Home', 'Kestrel Bloom', 'Greenhouse', 262, 'tiles', 'mp3'),
+    ('Untitled Demo', 'Mira Sol', 'Tape Sketches', 158, None, 'flac'),
 ]
+COVERS = 2   # the cover generator's version: a sandbox made with older covers is remade (songs, covers, database)
 
 
-def cover(path, hue, seed):
+def cover(path, style):
+    """A generated album cover, one of a few looks (no text, no rings that read as a UI element)"""
     from PIL import Image, ImageDraw, ImageFilter
     size = 600
     img = Image.new('RGB', (size, size))
-    px = img.load()
-    for y in range(size):
-        for x in range(size):
-            t = (x + y) / (2 * size)
-            r, g, b = colorsys.hsv_to_rgb((hue + 0.08 * t) % 1.0, 0.75 - 0.25 * t, 0.95 - 0.55 * t)
-            px[x, y] = (int(r * 255), int(g * 255), int(b * 255))
     d = ImageDraw.Draw(img, 'RGBA')
-    import random
-    rnd = random.Random(seed)
-    for _ in range(7):
-        cx, cy, rr = rnd.randint(0, size), rnd.randint(0, size), rnd.randint(40, 220)
-        r, g, b = colorsys.hsv_to_rgb((hue + rnd.uniform(-0.12, 0.18)) % 1.0, rnd.uniform(0.4, 0.9), rnd.uniform(0.6, 1.0))
-        d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), fill=(int(r * 255), int(g * 255), int(b * 255), rnd.randint(70, 160)))
-    img = img.filter(ImageFilter.GaussianBlur(2))
-    d = ImageDraw.Draw(img, 'RGBA')
-    d.ellipse((size * 0.3, size * 0.3, size * 0.7, size * 0.7), outline=(255, 255, 255, 200), width=10)
+    def hsv(h, s, v, a=255):
+        r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, v)
+        return (int(r * 255), int(g * 255), int(b * 255), a)
+    if style == 'sunset':      # warm orange sky over dark hills: an orange cover with a bright top and a dark foot
+        for y in range(size):
+            t = y / size
+            d.line([(0, y), (size, y)], fill=hsv(0.07 - 0.05 * t, 0.65 + 0.3 * t, 1.0 - 0.35 * t))
+        d.ellipse((330, 170, 470, 310), fill=hsv(0.13, 0.35, 1.0))
+        for i, (h, v) in enumerate(((0.98, 0.45), (0.96, 0.32), (0.94, 0.2))):
+            base = 360 + i * 70
+            pts = [(0, size)] + [(x, base + 40 * ((x * (3 + i) // 97) % 2) - 25 * ((x // (61 + 13 * i)) % 3)) for x in range(0, size + 1, 30)] + [(size, size)]
+            d.polygon(pts, fill=hsv(h, 0.7, v))
+        img = img.filter(ImageFilter.GaussianBlur(3))
+    elif style == 'bands':     # teal and sand diagonal bands
+        cols = [hsv(0.50, 0.75, 0.55), hsv(0.12, 0.35, 0.95), hsv(0.53, 0.55, 0.8), hsv(0.02, 0.6, 0.85), hsv(0.55, 0.8, 0.35)]
+        w = 130
+        for i in range(-6, 12):
+            x = i * w
+            d.polygon([(x, 0), (x + w, 0), (x + w - size, size), (x - size, size)], fill=cols[i % len(cols)])
+        img = img.filter(ImageFilter.GaussianBlur(1))
+    elif style == 'waves':     # violet night with soft wave lines
+        for y in range(size):
+            t = y / size
+            d.line([(0, y), (size, y)], fill=hsv(0.75 - 0.08 * t, 0.6, 0.25 + 0.45 * t))
+        import math
+        for k in range(9):
+            pts = [(x, 120 + k * 52 + 22 * math.sin(x / 70.0 + k)) for x in range(0, size + 1, 10)]
+            d.line(pts, fill=hsv(0.85 + 0.02 * k, 0.4, 1.0, 120), width=6)
+        img = img.filter(ImageFilter.GaussianBlur(2))
+    else:                      # green tiles of leaves
+        import random
+        rnd = random.Random(7)
+        n = 6
+        c = size // n
+        for gy in range(n):
+            for gx in range(n):
+                d.rectangle((gx * c, gy * c, gx * c + c, gy * c + c), fill=hsv(0.25 + rnd.uniform(-0.05, 0.08), rnd.uniform(0.4, 0.8), rnd.uniform(0.35, 0.85)))
+                if rnd.random() < 0.5:
+                    d.ellipse((gx * c + 12, gy * c + 12, gx * c + c - 12, gy * c + c - 12), fill=hsv(0.12, 0.5, 0.95, 90))
+        img = img.filter(ImageFilter.GaussianBlur(1))
     img.save(path, 'JPEG', quality=88)
 
 
 def song_file(path, title, artist, album, track, seconds, art, fmt):
-    cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-t', str(seconds), '-i', 'anullsrc=r=44100:cl=stereo',
-           '-i', art, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic',
-           '-metadata', 'title=' + title, '-metadata', 'artist=' + artist, '-metadata', 'album=' + album,
+    cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-t', str(seconds), '-i', 'anullsrc=r=44100:cl=stereo']
+    if art:
+        cmd += ['-i', art, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic']
+    cmd += ['-metadata', 'title=' + title, '-metadata', 'artist=' + artist, '-metadata', 'album=' + album,
            '-metadata', 'album_artist=' + artist, '-metadata', 'track=%d' % track, '-metadata', 'genre=Preview']
     if fmt == 'mp3':
-        cmd += ['-c:a', 'libmp3lame', '-b:a', '32k', '-c:v', 'copy', '-id3v2_version', '3']
+        cmd += ['-c:a', 'libmp3lame', '-b:a', '32k', '-id3v2_version', '3'] + (['-c:v', 'copy'] if art else [])
     else:
-        cmd += ['-c:a', 'flac', '-c:v', 'mjpeg']
+        cmd += ['-c:a', 'flac'] + (['-c:v', 'mjpeg'] if art else [])
     subprocess.run(cmd + [path], check=True)
 
 
@@ -84,12 +115,20 @@ def main():
     music = os.path.join(card, 'Music')
     rows, track = [], {}
     work = os.path.join(root, 'preview/covers')
+    stamp = os.path.join(work, 'version')
+    if not os.path.exists(stamp) or open(stamp).read().strip() != str(COVERS):
+        for d in (work, music):
+            shutil.rmtree(d, ignore_errors=True)
+        db = os.path.join(root, 'usr/data/fiio/db/song.db')
+        if os.path.exists(db):
+            os.remove(db)
     os.makedirs(work, exist_ok=True)
-    for i, (title, artist, album, sec, hue, fmt) in enumerate(SONGS):
+    write(root, 'preview/covers/version', '%d\n' % COVERS)
+    for i, (title, artist, album, sec, style, fmt) in enumerate(SONGS):
         track[album] = track.get(album, 0) + 1
-        art = os.path.join(work, album.replace(' ', '_') + '.jpg')
-        if not os.path.exists(art):
-            cover(art, hue, album)
+        art = os.path.join(work, album.replace(' ', '_') + '.jpg') if style else None
+        if art and not os.path.exists(art):
+            cover(art, style)
         d = os.path.join(music, artist, album)
         os.makedirs(d, exist_ok=True)
         name = '%02d %s.%s' % (track[album], title.replace('&', 'and'), fmt)
