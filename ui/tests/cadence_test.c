@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host tests for cadence_proto.c: protocol parsing, the manifest diff, the play queue file. */
 #include "cadence_proto.h"
+#include "dispname.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -390,8 +391,83 @@ static void t_clock_state(void){
     CHECK(cad_state_json(&s, out, sizeof out) > 0 && !strncmp(out, "{\"state\":null,", 14));
 }
 
+
+static void t_dispname(void){
+    char b[64];
+    dn_copy(b, sizeof b, "01 Song.mp3"); STREQ(b, "01 Song");
+    dn_copy(b, sizeof b, "Track.FLAC"); STREQ(b, "Track");
+    dn_copy(b, sizeof b, "a.b.c.opus"); STREQ(b, "a.b.c");
+    dn_copy(b, sizeof b, "Mr. Brightside"); STREQ(b, "Mr. Brightside");   /* not an extension */
+    dn_copy(b, sizeof b, "Vol. 2.5"); STREQ(b, "Vol. 2.5");
+    dn_copy(b, sizeof b, ".mp3"); STREQ(b, ".mp3");                         /* nothing left: kept */
+    dn_copy(b, sizeof b, "list.m3u8"); STREQ(b, "list");
+    dn_copy(b, sizeof b, "x .Wav"); STREQ(b, "x");
+    CHECK(dn_audio_ext("a/b.c/d") == NULL);
+}
+static void t_stream(void){
+    /* 4 min MP3 at 320 kbps: 9.6 MB, 40 KB/s of audio */
+    int64_t tot = 9600000; double dur = 240;
+    int64_t fast = cad_stream_need(tot, dur, 1000000, 0, 3);
+    CHECK(fast >= 120000 && fast <= 130000);                       /* a fast link: 3 s of audio is enough */
+    int64_t unk = cad_stream_need(tot, dur, 0, 0, 3);
+    CHECK(unk >= 2 * 120000 - 1 && unk < 300000);                  /* rate not measured: twice the lead */
+    int64_t slow = cad_stream_need(tot, dur, 20000, 0, 3);
+    CHECK(slow > tot / 2 && slow <= tot);                          /* half the audio rate: most of the file first */
+    CHECK(cad_stream_need(tot, dur, 30000, tot - 1000, 3) == tot); /* never beyond the end */
+    CHECK(cad_stream_need(1000, dur, 30000, 0, 3) == 1000);
+    CHECK(cad_stream_byte_at(tot, dur, 120) == tot / 2);
+    CHECK(cad_stream_byte_at(tot, dur, 300) == tot);
+    /* a slow link that is exactly fast enough never stalls: bytes(t) >= played(t) for every t */
+    int64_t need = cad_stream_need(tot, dur, 45000, 0, 3);
+    double B = (double)tot / dur, t0 = 0;
+    int ok = 1; for(double t = 0; t < dur; t += 1){ double have = need + 45000 * t; double play = B * (t - t0); if(have < (double)tot && have < play) ok = 0; }
+    CHECK(ok);
+    char n[200];
+    cad_stream_name("夜に駆ける", "YOASOBI", "1a2b3c4d", "mp3", n, sizeof n); STREQ(n, "夜に駆ける - YOASOBI [1a2b3c4d].mp3");
+    cad_stream_name("AC/DC: Live?", "", "x", "flac", n, sizeof n); STREQ(n, "AC-DC- Live [x].flac");
+    cad_stream_name("..  ", NULL, "t", "ogg", n, sizeof n); STREQ(n, "Song [t].ogg");
+    char longt[400] = ""; for(int i = 0; i < 60; i++) strcat(longt, "日");   /* 180 bytes: cut on a boundary */
+    int l = cad_stream_name(longt, NULL, "t", "mp3", n, sizeof n);
+    CHECK(l > 0 && l < 130);
+    { const char *e = strstr(n, " [t]"); CHECK(e && (e - n) % 3 == 0); }
+    cad_ranges r; memset(&r, 0, sizeof r);
+    int64_t f, t;
+    CHECK(cad_ranges_gap(&r, 0, 1000, &f, &t) && f == 0 && t == 1000);
+    cad_ranges_add(&r, 0, 100);
+    cad_ranges_add(&r, 500, 600);
+    CHECK(r.n == 2);
+    CHECK(cad_ranges_end_from(&r, 50) == 100 && cad_ranges_end_from(&r, 550) == 600 && cad_ranges_end_from(&r, 200) == 200);
+    CHECK(cad_ranges_gap(&r, 520, 1000, &f, &t) && f == 600 && t == 1000);
+    CHECK(cad_ranges_gap(&r, 0, 1000, &f, &t) && f == 100 && t == 500);
+    cad_ranges_add(&r, 600, 1000);
+    CHECK(cad_ranges_gap(&r, 700, 1000, &f, &t) && f == 100 && t == 500);   /* wraps to the first hole */
+    cad_ranges_add(&r, 100, 500);
+    CHECK(r.n == 1 && r.a[0] == 0 && r.b[0] == 1000);
+    CHECK(!cad_ranges_gap(&r, 0, 1000, &f, &t));
+}
+static void t_end(void){
+    cad_end_in e; memset(&e, 0, sizeof e);
+    e.dur_ms = 200000; e.have_track = 1; e.ours = 1;
+    e.playing = 1; e.pos_ms = e.max_pos_ms = 199500; e.played_ms = 199500;
+    CHECK(cad_end_check(&e) == CAD_END_NO);                         /* still playing */
+    e.playing = 0; e.idle_ms = 1300;
+    CHECK(cad_end_check(&e) == CAD_END_NEAR_END);
+    e.pos_ms = 0; e.max_pos_ms = 193000;                            /* position back to 0 at the stop */
+    CHECK(cad_end_check(&e) == CAD_END_STOPPED);
+    e.user_paused = 1;                                              /* a pause the person made: not an end... */
+    e.pos_ms = 100000; e.max_pos_ms = 100000; e.idle_ms = 60000; e.played_ms = 100000;
+    CHECK(cad_end_check(&e) == CAD_END_NO);
+    e.user_paused = 0;                                              /* ...nor a headset pause mid-song */
+    CHECK(cad_end_check(&e) == CAD_END_NO);
+    e.have_track = 0; e.ours = 0;
+    CHECK(cad_end_check(&e) == CAD_END_GONE);
+    memset(&e, 0, sizeof e); e.dur_ms = 30000; e.have_track = 1; e.ours = 1; e.pos_ms = -1; e.max_pos_ms = 0;
+    e.played_ms = 35000; e.idle_ms = 2000;                          /* no position ever reported */
+    CHECK(cad_end_check(&e) == CAD_END_CLOCK);
+    CHECK(!strcmp(cad_end_name(CAD_END_STOPPED), "stopped after the end"));
+}
 int main(void){
-    t_json(); t_answers(); t_records(); t_sse(); t_commands(); t_http(); t_paths(); t_index_diff(); t_plays(); t_clock_state();
+    t_json(); t_answers(); t_records(); t_sse(); t_commands(); t_http(); t_paths(); t_index_diff(); t_plays(); t_clock_state(); t_stream(); t_end(); t_dispname();
     printf("cadence_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

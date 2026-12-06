@@ -4,7 +4,11 @@
 """A small stand-in for the Cadence server's linked-device API (/api/device/v1, the server's docs/linked-devices.md, protocol 1
 revision 1), for developing and testing the Disc's Cadence app in the host preview before (and beside) the real server.
 
-    python3 tools/cadence_mock.py [--port 8099] [--auto-approve] [--songs 14]
+    python3 tools/cadence_mock.py [--port 8099] [--auto-approve] [--songs 22] [--secs 20] [--kbps 128] [--rate KB/s] [--token ld_x]
+
+--rate throttles audio downloads (time to first audio over a slow Wi-Fi), --token pre-links a device for scripted runs.
+The last two albums are a Japanese one and one whose covers are every odd shape (16:9, tall, 96 px, 1500 px, PNG,
+progressive JPEGs).
 
 Plain HTTP on 127.0.0.1 only. Songs are short stereo MP3 tones made once with ffmpeg (tagged, with CADENCE_KEY),
 covers are generated JPEGs (Pillow). Everything is in memory; the control endpoints under /mock/ drive a test:
@@ -29,7 +33,13 @@ ALBUMS = [
     ('Kessoku Band', 'Kessoku Band', 2022, 'Rock', ['Seishun Complex', 'Hitoribocchi Tokyo', 'Distortion!!', 'Guitar, Loneliness and Blue Planet', 'Karakara']),
     ('Lumen', 'Night Drive', 2021, 'Synthwave', ['Neon Avenue', 'Afterglow', 'Overpass', 'Tail Lights']),
     ('Aiko Tanaka', 'Paper Moons', 2019, 'Pop', ['Paper Moons', 'Small Hours', 'Letters', 'Tidewater', 'Goodnight, Station']),
+    ('ヨルシカ', '月光の下で', 2023, 'J-Pop', ['夜に駆ける (Cover)', '花に亡霊', 'ただ君に晴れ']),
+    ('MonochroMenace', 'Video Uploads', 2024, 'Electronic', ['16:9 Thumbnail', 'Tall Poster', 'Tiny Icon', 'Huge Scan', 'PNG Cover']),
 ]
+# the shape of each album's cover: Cadence's art can be anything a source gave it (video thumbnails are 16:9)
+ART_SHAPES = ['square', 'square', 'square', 'wide', 'wide']
+KBPS = 128
+RATE = [0]
 COLORS = [(0x3B, 0x5B, 0xA9), (0xC0, 0x3A, 0x6B), (0x2E, 0x8B, 0x57), (0xD9, 0x8B, 0x2B)]
 
 
@@ -64,6 +74,7 @@ class State:
         self.audio = {'formats': ['mp3', 'flac'], 'lossless': True, 'target': 'mp3', 'kbps': 320}
         self.discord = {'show': False}
         self.manifest_rev = 1
+        self.art_files = {}
         self.cmd_n = 0
         self.build(n_songs)
 
@@ -95,7 +106,15 @@ class State:
                 self.songs[key] = rec
                 self.bump('song', key, rec)
                 k += 1
-            self.make_art(art, COLORS[ai % len(COLORS)], album)
+            self.make_art(art, COLORS[ai % len(COLORS)], album, ART_SHAPES[ai % len(ART_SHAPES)])
+            if album == 'Video Uploads':   # one cover per song here: every odd shape (wide, tall, tiny, huge, PNG)
+                for si, shape in enumerate(['wide', 'tall', 'tiny', 'huge', 'png']):
+                    k2 = 'added:mock%04d' % (k - len(titles) + si)
+                    if k2 in self.songs:
+                        ref = 'h:%032x' % (0x100 + si)
+                        self.songs[k2]['art'] = ref
+                        self.make_art(ref, COLORS[si % len(COLORS)], shape, shape)
+                        self.bump('song', k2, self.songs[k2])
             self.bump('album', akey, {'t': 'album', 'key': akey, 'name': album, 'artist': artist, 'year': year,
                                       'count': len([s for s in self.songs.values() if s['albumKey'] == akey]), 'art': art})
             self.bump('artist', 'ar:%04x' % (ai + 1), {'t': 'artist', 'key': 'ar:%04x' % (ai + 1), 'name': artist,
@@ -146,11 +165,11 @@ class State:
         self.bump('playlist', p['key'], {k: v for k, v in p.items() if k != 'songs'})
 
     def make_audio(self, key, rec, freq):
-        path = os.path.join(ROOT, 'audio', key.replace(':', '_') + '.mp3')
+        path = os.path.join(ROOT, 'audio', key.replace(':', '_') + '-%d-%dk.mp3' % (int(rec['dur']), KBPS))
         if not os.path.exists(path):
             tmp = path + '.tmp.mp3'
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=%d:duration=%d' % (freq, int(rec['dur'])),
-                            '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '128k',
+                            '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '%dk' % KBPS,
                             '-metadata', 'title=' + rec['title'], '-metadata', 'artist=' + rec['artist'],
                             '-metadata', 'album=' + rec['album'], '-metadata', 'album_artist=' + rec['albumArtist'],
                             '-metadata', 'track=%d' % rec['track'], '-metadata', 'CADENCE_KEY=' + key, tmp], check=True)
@@ -159,18 +178,29 @@ class State:
         d = hashlib.sha256(data).digest()
         self.files[key] = (path, len(data), base64.b64encode(d).decode(), d.hex())
 
-    def make_art(self, ref, rgb, text):
-        path = os.path.join(ROOT, 'art', ref.replace(':', '_') + '.jpg')
+    def make_art(self, ref, rgb, text, shape='square'):
+        path = os.path.join(ROOT, 'art', ref.replace(':', '_') + '-' + shape + '.img')
+        self.art_files[ref] = path
         if os.path.exists(path):
             return
         try:
             from PIL import Image, ImageDraw
-            im = Image.new('RGB', (360, 360), rgb)
+            w, h = {'square': (360, 360), 'wide': (1280, 720), 'tall': (600, 900), 'tiny': (96, 96), 'huge': (1500, 1500),
+                    'png': (500, 400)}[shape]
+            im = Image.new('RGB', (w, h), rgb)
             d = ImageDraw.Draw(im)
-            for i in range(0, 360, 24):
-                d.ellipse((180 - i, 180 - i, 180 + i, 180 + i), outline=tuple(min(255, c + 40) for c in rgb), width=3)
-            d.text((24, 300), text, fill=(255, 255, 255))
-            im.save(path, 'JPEG', quality=85, progressive=False)
+            cx, cy = w // 2, h // 2
+            for i in range(0, max(w, h), max(4, min(w, h) // 15)):
+                d.ellipse((cx - i, cy - i, cx + i, cy + i), outline=tuple(min(255, c + 40) for c in rgb), width=max(1, min(w, h) // 120))
+            # a frame and a cross: stretching or a wrong crop shows at once
+            d.rectangle((0, 0, w - 1, h - 1), outline=(255, 255, 255), width=max(2, min(w, h) // 40))
+            d.line((cx, 0, cx, h), fill=(255, 220, 0), width=max(1, min(w, h) // 90))
+            d.line((0, cy, w, cy), fill=(255, 220, 0), width=max(1, min(w, h) // 90))
+            d.text((max(4, cx - 40), max(4, cy + 8)), text, fill=(255, 255, 255))
+            if shape == 'png':
+                im.save(path, 'PNG')
+            else:
+                im.save(path, 'JPEG', quality=85, progressive=shape in ('wide', 'huge'))
         except ImportError:
             open(path, 'wb').write(b'')
 
@@ -513,8 +543,8 @@ class H(BaseHTTPRequestHandler):
         self.ndjson(lines)
 
     def art(self, ref):
-        path = os.path.join(ROOT, 'art', ref.replace(':', '_') + '.jpg')
-        if not os.path.exists(path):
+        path = S.art_files.get(ref)
+        if not path or not os.path.exists(path):
             return self.err(404, 'not_found', 'No such cover.')
         data = open(path, 'rb').read()
         self.send_response(200)
@@ -564,6 +594,8 @@ class H(BaseHTTPRequestHandler):
         if self.command == 'HEAD':
             return
         slow = float(os.environ.get('MOCK_SLOW', '0'))
+        rate = RATE[0] * 1024          # --rate: bytes a second, like a slow Wi-Fi
+        t0, sent = time.monotonic(), 0
         with open(path, 'rb') as fh:
             fh.seek(start)
             left = end - start + 1
@@ -571,10 +603,18 @@ class H(BaseHTTPRequestHandler):
                 chunk = fh.read(min(16384, left))
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 left -= len(chunk)
+                sent += len(chunk)
                 if slow:
                     time.sleep(slow)
+                if rate:
+                    ahead = sent / rate - (time.monotonic() - t0)
+                    if ahead > 0:
+                        time.sleep(ahead)
 
     def manifest(self):
         with LOCK:
@@ -710,8 +750,18 @@ def main():
     ap.add_argument('--songs', type=int, default=14)
     ap.add_argument('--secs', type=int, default=20, help='length of each song')
     ap.add_argument('--extra', type=int, default=0, help='a large library: this many more songs, for the long lists')
+    ap.add_argument('--kbps', type=int, default=128, help="the songs' MP3 bitrate")
+    ap.add_argument('--rate', type=int, default=0, help='audio download speed in KB/s (0 = as fast as it goes)')
+    ap.add_argument('--token', default='', help='a device token that is already linked (device 7), for scripted tests')
     a = ap.parse_args()
+    global KBPS
+    KBPS = a.kbps
+    RATE[0] = a.rate
     S = State(a.songs, a.auto_approve, a.secs, a.extra)
+    if a.token:
+        S.tokens[a.token] = 7
+        S.devices[7] = {'name': 'Snowsky Disc', 'settings': {}, 'description': {}}
+        S.next_dev = 8
     srv = ThreadingHTTPServer(('127.0.0.1', a.port), H)
     srv.daemon_threads = True
     print('cadence mock on http://127.0.0.1:%d (%d songs)' % (a.port, len(S.songs)), flush=True)

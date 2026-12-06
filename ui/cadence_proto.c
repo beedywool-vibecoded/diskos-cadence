@@ -1186,3 +1186,121 @@ int cad_state_json(const cad_state *s, char *out, size_t cap){
        || jraw(&o, &left, "\"have\":%d,\"total\":%d}}}", s->sync_have, s->sync_total)) return -1;
     return (int)(o - out);
 }
+
+/* ================================================================ progressive streaming */
+int64_t cad_stream_byte_at(int64_t total, double dur_s, double t_s){
+    if(total <= 0 || dur_s <= 0) return t_s > 0 ? (int64_t)(t_s * 40000.0) : 0;
+    if(t_s <= 0) return 0;
+    if(t_s >= dur_s) return total;
+    return (int64_t)((double)total * (t_s / dur_s));
+}
+int64_t cad_stream_need(int64_t total, double dur_s, double rate_Bps, int64_t pos_byte, double lead_s){
+    double B = total > 0 && dur_s > 1 ? (double)total / dur_s : 40000.0;   /* the audio's bytes a second */
+    if(pos_byte < 0) pos_byte = 0;
+    double lead = B * lead_s;
+    if(lead < 32768) lead = 32768;                     /* headers (ID3 with a cover, Ogg's) come first */
+    if(rate_Bps <= 0) lead *= 2;
+    double need = lead;
+    if(rate_Bps > 0 && total > 0 && rate_Bps < B * 1.25){
+        /* the download is not comfortably ahead: hold back what it could not catch up before the end */
+        double rest = (double)(total - pos_byte);
+        need = rest * (1.0 - rate_Bps / (B * 1.25)) + lead;
+    }
+    int64_t at = pos_byte + (int64_t)need;
+    if(total > 0 && at > total) at = total;
+    return at;
+}
+int cad_stream_name(const char *title, const char *artist, const char *tag, const char *ext, char *out, size_t cap){
+    char base[128]; size_t o = 0;
+    const char *parts[3] = { title && *title ? title : "Song", artist && *artist ? " - " : NULL, artist };
+    for(int k = 0; k < 3; k++){
+        const char *s = parts[k];
+        if(!s || (k == 2 && !parts[1])) continue;
+        for(; *s && o < 100; s++){
+            unsigned char c = (unsigned char)*s;
+            if(c < 0x20 || strchr("\\/:*?\"<>|", c)) c = c == '/' || c == ':' ? '-' : ' ';
+            base[o++] = (char)c;
+        }
+    }
+    base[o] = 0;
+    /* a UTF-8 sequence cut at 100 bytes is dropped whole */
+    while(o && ((unsigned char)base[o - 1] & 0xC0) == 0x80) o--;
+    if(o && ((unsigned char)base[o - 1] & 0x80)){
+        unsigned char lead = (unsigned char)base[o - 1];
+        if(lead >= 0xC0) o--;                           /* a lead byte with its continuation cut off */
+    }
+    /* check the last sequence is whole: walk back to its lead and count */
+    { size_t i = o; while(i && ((unsigned char)base[i - 1] & 0xC0) == 0x80) i--;
+      if(i){ unsigned char l = (unsigned char)base[i - 1]; size_t want = l >= 0xF0 ? 4 : l >= 0xE0 ? 3 : l >= 0xC0 ? 2 : 1; if(o - (i - 1) < want) o = i - 1; } }
+    base[o] = 0;
+    /* squeeze spaces, trim spaces and dots at both ends */
+    char *w = base; const char *r = base; int sp = 0;
+    while(*r == ' ' || *r == '.') r++;
+    for(; *r; r++){ if(*r == ' '){ if(!sp) *w++ = ' '; sp = 1; } else { *w++ = *r; sp = 0; } }
+    while(w > base && (w[-1] == ' ' || w[-1] == '.')) w--;
+    *w = 0;
+    if(!base[0]) snprintf(base, sizeof base, "Song");
+    int n = snprintf(out, cap, "%s [%s].%s", base, tag ? tag : "", ext && *ext ? ext : "mp3");
+    return n < 0 ? 0 : (size_t)n >= cap ? (int)cap - 1 : n;
+}
+void cad_ranges_add(cad_ranges *r, int64_t a, int64_t b){
+    if(b <= a) return;
+    /* merge every run that touches [a, b), then insert in order */
+    int64_t na = a, nb = b; int k = 0;
+    int64_t ta[CAD_RANGES_MAX + 1], tb[CAD_RANGES_MAX + 1]; int placed = 0;
+    for(int i = 0; i < r->n; i++){
+        if(r->b[i] < na || r->a[i] > nb){                 /* apart */
+            if(!placed && r->a[i] > nb){ ta[k] = na; tb[k] = nb; k++; placed = 1; }
+            ta[k] = r->a[i]; tb[k] = r->b[i]; k++;
+        } else { if(r->a[i] < na) na = r->a[i]; if(r->b[i] > nb) nb = r->b[i]; }
+    }
+    if(!placed){ ta[k] = na; tb[k] = nb; k++; }
+    if(k > CAD_RANGES_MAX){                               /* too many holes: keep the first runs, the last one is dropped */
+        k = CAD_RANGES_MAX;
+    }
+    for(int i = 0; i < k; i++){ r->a[i] = ta[i]; r->b[i] = tb[i]; }
+    r->n = k;
+}
+int64_t cad_ranges_end_from(const cad_ranges *r, int64_t at){
+    for(int i = 0; i < r->n; i++) if(r->a[i] <= at && at < r->b[i]) return r->b[i];
+    return at;
+}
+int cad_ranges_gap(const cad_ranges *r, int64_t at, int64_t total, int64_t *from, int64_t *to){
+    for(int pass = 0; pass < 2; pass++){
+        int64_t p = pass ? 0 : at;
+        if(pass && at == 0) break;
+        for(;;){
+            int64_t e = cad_ranges_end_from(r, p);
+            if(e != p){ p = e; continue; }
+            break;
+        }
+        if(total > 0 && p >= total) continue;
+        if(total <= 0 && pass) break;
+        int64_t nx = total > 0 ? total : -1;
+        for(int i = 0; i < r->n; i++) if(r->a[i] > p && (nx < 0 || r->a[i] < nx)) nx = r->a[i];
+        *from = p; *to = nx;
+        return 1;
+    }
+    return 0;
+}
+
+/* ================================================================ the end of a queued song */
+int cad_end_check(const cad_end_in *in){
+    if(!in->have_track && in->played_ms > 1500) return CAD_END_GONE;   /* the player let the track go */
+    if(in->playing) return CAD_END_NO;
+    long dur = in->dur_ms;
+    if(in->ours && dur > 0){
+        /* the position reached the end: no pause by the person this close to the end counts as a pause */
+        if(in->idle_ms >= 1000 && in->pos_ms >= dur - 700) return CAD_END_NEAR_END;
+        if(in->idle_ms >= 1200 && !in->user_paused && in->max_pos_ms >= dur - 3000) return CAD_END_NEAR_END;
+        /* some firmwares put the position back to 0 when a Single-mode song stops */
+        if(in->idle_ms >= 1200 && !in->user_paused && in->max_pos_ms >= dur - 8000 && in->pos_ms < 1500) return CAD_END_STOPPED;
+    }
+    /* no usable position at all: the time it spent playing says the song is over */
+    if(dur > 0 && !in->user_paused && in->max_pos_ms < 1000 && in->idle_ms >= 1500 && in->played_ms >= dur + 4000) return CAD_END_CLOCK;
+    return CAD_END_NO;
+}
+const char *cad_end_name(int why){
+    static const char *const N[] = { "none", "position at the end", "stopped after the end", "track gone", "time played" };
+    return why >= 0 && why <= CAD_END_CLOCK ? N[why] : "?";
+}

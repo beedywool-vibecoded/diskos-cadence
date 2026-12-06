@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "dispname.h"
 #include "sdio.h"
 #include "musicdb.h"
 #include "sqlite3.h"
@@ -479,7 +480,7 @@ static int mdb_read(int compare){
                 return 0;
             }
         }
-        snprintf(s->title,  MDB_STR, "%s", colt(st,0));
+        snprintf(s->title,  MDB_STR, "%s", colt(st,0)); dn_strip_audio_ext(s->title);   /* a title that is a file name: no extension */
         snprintf(s->artist, MDB_STR, "%s", colt(st,1));
         snprintf(s->album,  MDB_STR, "%s", colt(st,2));
         s->album_h = album_hash(colt(st,2));
@@ -602,6 +603,26 @@ const mdb_song_t *mdb_song(int i){ return (i>=0 && i<g_n) ? &g_songs[i] : NULL; 
 
 /* On-demand PATH lookup by song ID (not cached in mdb_song_t to save RAM;
  * taps are rare so a per-tap query is fine). 1 found, 0 absent, -1 retry. */
+/* rows the next scan removes (scanner.c delete_not_library): files that are not songs, and songs under the given
+ * folders (Cadence's synced songs). -1 = can't tell now */
+int mdb_count_not_library(const char *const *dirs, int n){
+    sqlite3 *d=db(); if(!d) return -1;
+    sqlite3_stmt *st=NULL; int total=0;
+    if(sqlite3_prepare_v2(d,"SELECT COUNT(*) FROM SONG WHERE COALESCE(IS_CUE,0)=0 AND COALESCE(IS_ISO,0)=0 AND ("
+        "lower(PATH) LIKE '%.m3u' OR lower(PATH) LIKE '%.m3u8' OR lower(PATH) LIKE '%.pls' OR lower(PATH) LIKE '%.cue'"
+        " OR lower(PATH) LIKE '%.txt' OR lower(PATH) LIKE '%.jpg' OR lower(PATH) LIKE '%.png' OR lower(PATH) LIKE '%.lrc');",
+        -1,&st,NULL)!=SQLITE_OK) return -1;
+    if(sqlite3_step(st)==SQLITE_ROW) total+=sqlite3_column_int(st,0);
+    sqlite3_finalize(st);
+    for(int i=0;i<n;i++){
+        char pre[TRACK_PATH_MAX+2]; int k=snprintf(pre,sizeof pre,"%s/",dirs[i]);
+        if(sqlite3_prepare_v2(d,"SELECT COUNT(*) FROM SONG WHERE substr(PATH,1,?2)=?1;",-1,&st,NULL)!=SQLITE_OK) return -1;
+        sqlite3_bind_text(st,1,pre,k,SQLITE_STATIC); sqlite3_bind_int(st,2,k);
+        if(sqlite3_step(st)==SQLITE_ROW) total+=sqlite3_column_int(st,0);
+        sqlite3_finalize(st);
+    }
+    return total;
+}
 int mdb_song_path(int id, char *out, int cap){
     if(!out || cap<=0) return 0;
     sqlite3 *d=db(); if(!d) return -1;
@@ -695,7 +716,7 @@ int mdb_current_play(mdb_song_t *out, int *pos_ms, int *is_playing){
     int got = 0;
     if(sqlite3_step(st) == SQLITE_ROW){
         if(out){
-            snprintf(out->title,  MDB_STR, "%s", colt(st,0));
+            snprintf(out->title,  MDB_STR, "%s", colt(st,0)); dn_strip_audio_ext(out->title);   /* a title that is a file name: no extension */
             snprintf(out->artist, MDB_STR, "%s", colt(st,1));
             snprintf(out->album,  MDB_STR, "%s", colt(st,2));
             out->dur_ms = sqlite3_column_int(st,3);
@@ -1782,7 +1803,7 @@ int mdb_favorites(mdb_song_t *out, int cap, int stock_order){
     int n=0;
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
         mdb_song_t *s = &out[n++];
-        snprintf(s->title,  MDB_STR, "%s", colt(st,0));
+        snprintf(s->title,  MDB_STR, "%s", colt(st,0)); dn_strip_audio_ext(s->title);   /* a title that is a file name: no extension */
         snprintf(s->artist, MDB_STR, "%s", colt(st,1));
         snprintf(s->album,  MDB_STR, "%s", colt(st,2));
         s->album_h = album_hash(colt(st,2));
@@ -1858,7 +1879,7 @@ static int mdb_stats_list(mdb_song_t *out, int cap, int by_recent){
     int n=0;
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
         mdb_song_t *s = &out[n++];
-        snprintf(s->title,  MDB_STR, "%s", colt(st,0));
+        snprintf(s->title,  MDB_STR, "%s", colt(st,0)); dn_strip_audio_ext(s->title);   /* a title that is a file name: no extension */
         snprintf(s->artist, MDB_STR, "%s", colt(st,1));
         snprintf(s->album,  MDB_STR, "%s", colt(st,2));
         s->album_h = album_hash(colt(st,2));
@@ -3140,7 +3161,7 @@ int mdb_playlist_songs(long pid, mdb_song_t *out, int cap){
     sqlite3_bind_int64(st, 1, pid);
     int n=0;
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
-        snprintf(out[n].title,  MDB_STR, "%s", colt(st,0));
+        snprintf(out[n].title,  MDB_STR, "%s", colt(st,0)); dn_strip_audio_ext(out[n].title);   /* a title that is a file name: no extension */
         snprintf(out[n].artist, MDB_STR, "%s", colt(st,1));
         out[n].album[0]=0; out[n].album_h=0; out[n].genre[0]=0;
         out[n].dur_ms = sqlite3_column_int(st,2); out[n].id = 0;
@@ -3169,7 +3190,7 @@ int mdb_playlist_display(long pid, mdb_playlist_display_t **out){
     sqlite3_bind_int64(st,1,pid);
     int n=0,rc=SQLITE_DONE;
     while(n<cap && (rc=sqlite3_step(st))==SQLITE_ROW){
-        snprintf(rows[n].title,MDB_STR,"%s",colt(st,0));
+        snprintf(rows[n].title,MDB_STR,"%s",colt(st,0)); dn_strip_audio_ext(rows[n].title);   /* a title that is a file name: no extension */
         snprintf(rows[n].artist,MDB_STR,"%s",colt(st,1));
         trim(rows[n].title); trim(rows[n].artist);
         rows[n].dur_ms=sqlite3_column_int(st,2);
@@ -3625,7 +3646,7 @@ int mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int cap
     sqlite3_bind_text(st, 1, BOOK_SCOPE_NAME, -1, SQLITE_STATIC);   /* hide the reserved book-scope playlist */
     int n=0;
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
-        snprintf(names[n], MDB_STR, "%s", colt(st,0)); trim(names[n]);
+        snprintf(names[n], MDB_STR, "%s", colt(st,0)); trim(names[n]); dn_strip_audio_ext(names[n]);
         ids[n] = (long)sqlite3_column_int64(st,1);
         if(counts) counts[n] = sqlite3_column_int(st,2);
         n++;

@@ -74,13 +74,26 @@ void cadence_refresh(void);           /* hello + library delta now (a Cadence sc
 /* ---- for cadence_play.c (UI thread) and the workers ---- */
 /* the card path of a synced song, "" when not on the card (index.tsv, in memory) */
 int  cadence_synced_path(const char *key, char *out, size_t cap);
+int  cadence_scan_excluded(const char *abs_dir);           /* scanner.c: a folder of Cadence's synced songs */
+int  cadence_scan_exclusion_dirs(char (*out)[CAD_PATH_MAX], int cap);   /* those folders, absolute */
 int  cadence_key_for_path(const char *path, char *key, size_t cap);   /* synced or stream cache file -> key */
 int  cadence_cover_for_path(const char *track, char *out, size_t cap); /* any thread: 1 = the song's server cover file */
-int  cadence_cover_take_ready(char *track, size_t cap);   /* UI: 1 = a cover asked for above has landed */
+int  cadence_cover_take_ready(char *track, size_t cap);
+int  cadence_file_whole(const char *path);                 /* any thread: not a stream part still growing */   /* UI: 1 = a cover asked for above has landed */
 int  cadence_local_cover(const char *path, char *hash, size_t cap);   /* UI: the Disc's own file's sidecar cover hash */
-/* stream downloads: want = the song to fetch now (priority) and the next one */
-void cadence_stream_want(const char *now_key, const char *next_key);
+/* stream downloads: want = the song to fetch now (priority) and the next one, with their tags (the file's name) */
+void cadence_stream_want(const char *now_key, const char *now_title, const char *now_artist,
+                         const char *next_key, const char *next_title, const char *next_artist);
 int  cadence_stream_ready(const char *key, char *path, size_t cap);   /* 1 = whole file on the card */
+typedef struct {
+    char path[CAD_PATH_MAX];
+    int active, complete;            /* active: being fetched now */
+    int64_t total, have_from0;       /* bytes; have_from0: held without a hole from the start */
+    cad_ranges have;                 /* what is held (active only) */
+    double rate;                     /* bytes a second of this download */
+} cadence_stream_st;
+int  cadence_stream_status(const char *key, cadence_stream_st *out);  /* 1 = a file (whole or part) exists */
+void cadence_stream_seek(const char *key, int64_t byte);  /* the player needs this byte next (a seek beyond the part) */
 int  cadence_stream_failed(const char *key, char *code, size_t cap);  /* 1 = the last try failed */
 void cadence_prepare(const char *const *keys, int n);    /* POST songs/prepare (warm the server) */
 void cadence_post_state(const char *json);                /* the next state report (latest wins) */
@@ -100,6 +113,11 @@ void cadence_play_tick(void);
 int  cadence_play_keys(const char *const *keys, int n, int start, double position, int playing);   /* 1 = taken */
 int  cadence_play_active(void);                           /* the Cadence queue owns playback */
 int  cadence_play_transport(int next);                    /* next/previous while it does; 1 = handled */
-void cadence_play_note_toggle(void);                      /* a play/pause tap (a pause is not a song's end) */
+void cadence_play_note_toggle(void);
+int  cadence_play_buffering(void);                        /* the song waits for its bytes (the theme's loader shows) */
+int  cadence_play_seek_hook(long ms);                     /* main.c ui_seek_to: 1 = deferred until the bytes are here */
+typedef struct { char title[CAD_TXT], artist[CAD_TXT]; long dur_ms; int index; } cadence_row;
+int  cadence_play_rows(cadence_row *out, int cap, int *more);   /* Up Next: the current song first; 0 = no queue */
+int  cadence_play_jump(int index);                        /* 1 = that song starts */                      /* a play/pause tap (a pause is not a song's end) */
 int  cadence_command_take(char *json, size_t cap);        /* the next live command for the UI thread, 1 = got one */
 #endif

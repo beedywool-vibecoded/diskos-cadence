@@ -237,4 +237,40 @@ typedef struct {
     const char *device_name;
 } cad_state;
 int cad_state_json(const cad_state *s, char *out, size_t cap);   /* bytes or -1 */
+
+/* ---- progressive streaming (the Disc's side of 5.4) ---- */
+/* Where the bytes must reach (absolute offset) before the player may (re)start at pos_byte: lead_s of audio ahead
+ * always, and when the download is slower than 1.25 x the audio's byte rate, enough that it never catches up with
+ * the player before the end. total <= 0 (unknown length) assumes 40 KB/s audio; rate_Bps <= 0 (not measured yet)
+ * asks for twice the lead. Never beyond total. */
+int64_t cad_stream_need(int64_t total, double dur_s, double rate_Bps, int64_t pos_byte, double lead_s);
+/* the byte offset of a time in a song of total bytes and dur_s seconds (linear: CBR, or close enough to ask a range) */
+int64_t cad_stream_byte_at(int64_t total, double dur_s, double t_s);
+/* A file name for the stream cache the stock player can show if it ever does: "<title> - <artist> [<tag>].<ext>",
+ * FAT-safe (no \ / : * ? " < > | or control characters, no leading/trailing dots or spaces), cut on a UTF-8 boundary
+ * to fit 120 bytes. tag keeps names unique. Returns the length. */
+int cad_stream_name(const char *title, const char *artist, const char *tag, const char *ext, char *out, size_t cap);
+/* byte ranges held by a partly downloaded file (sorted, merged) */
+#define CAD_RANGES_MAX 8
+typedef struct { int64_t a[CAD_RANGES_MAX], b[CAD_RANGES_MAX]; int n; } cad_ranges;
+void cad_ranges_add(cad_ranges *r, int64_t a, int64_t b);           /* [a, b) */
+int64_t cad_ranges_end_from(const cad_ranges *r, int64_t at);       /* end of the held run containing at, else at */
+/* the next gap to fetch: the first at or after at, else the first from 0; 0 = none below total. *to = gap end */
+int cad_ranges_gap(const cad_ranges *r, int64_t at, int64_t total, int64_t *from, int64_t *to);
+
+/* ---- the end of a queued song (cadence_play.c), from several signals ---- */
+typedef struct {
+    long dur_ms;              /* the song's length (catalog, else the player's) */
+    long max_pos_ms;          /* the furthest position seen for this item */
+    long pos_ms;              /* the latest position */
+    int  playing;             /* the player plays (position moving) */
+    int  have_track, ours;    /* the player reports a track, and it is this item's file */
+    long idle_ms;             /* how long it has not been playing */
+    long played_ms;           /* wall-clock time it spent playing since this item started */
+    int  user_paused;         /* the person paused it on the Disc or remotely */
+} cad_end_in;
+enum { CAD_END_NO = 0, CAD_END_NEAR_END, CAD_END_STOPPED, CAD_END_GONE, CAD_END_CLOCK };
+/* why the song is over (CAD_END_*), or CAD_END_NO. A pause in the middle is never an end. */
+int cad_end_check(const cad_end_in *in);
+const char *cad_end_name(int why);
 #endif

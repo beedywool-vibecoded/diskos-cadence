@@ -11,6 +11,8 @@
 #include "cast_ctlw.h"
 #include "airplay_ipc.h"
 #include "audio_stock.h"
+#include "cadence.h"
+#include "dispname.h"
 extern unsigned ui_airplay_attempt(void);
 extern int ui_airplay_queue_view(cw_view *);
 extern int ui_airplay_queue_edit(uint32_t, int, unsigned);
@@ -42,6 +44,9 @@ static unsigned    g_un_seq;           /* its path_seq then: a track change sinc
 static cw_view     g_un_view;
 static int         g_un_source; static unsigned g_un_attempt;
 static int         g_un_cast;          /* the list shows the Cast queue */
+static int         g_un_cad, g_un_cad_sig;   /* the list shows the Cadence queue (cadence_play.c), and what it was read at */
+static int         g_un_cad_idx[UN_SHOW + 1];
+static int un_cad_sig(void){ cadence_row r[1]; int more = 0; int n = cadence_play_rows(r, 1, &more); return n ? r[0].index * 1009 + more + 1 : 0; }
 
 static void un_rebuild(void);
 
@@ -139,6 +144,7 @@ static void un_row_cb(lv_event_t *e){
     if(i < 0 || i >= g_un_n) return;
     int suppressed = g_un_suppress; g_un_suppress = -1; if(i == suppressed) return;
     if(i == 0){ screen_return_to(SCR_NOWPLAYING); return; }        /* the current song */
+    if(g_un_cad){ if(cadence_play_jump(g_un_cad_idx[i])) screen_return_to(SCR_NOWPLAYING); else un_rebuild(); return; }
     if(!un_still_current()){ un_rebuild(); ui_toast("Queue changed"); return; }   /* never jump from a stale list */
     if(g_un_cast && playback_source() == PB_SRC_AIRPLAY && (g_un_view.fl[i] & (CQ_F_CUE | CQ_F_ISO))){
         ui_toast(g_un_view.fl[i] & CQ_F_ISO ? "SACD ISO can't be beamed" : "CUE tracks can't be beamed"); return;
@@ -170,10 +176,10 @@ static void un_add_row(int i){
     ui_on(r, un_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i, "upnext.un_row", UI_CORE);
 
     lv_obj_t *t = indic_label_create(r);                           /* title (may be non-Latin) */
-    if(cur && !g_un_cast){
+    if(cur && !g_un_cast && !g_un_cad){
         g_un_title = t;
         track_state_t st; ipc_get_state(&st); un_update_title(&st);
-    } else lv_label_set_text(t, q->title[0] ? q->title : "Untitled");
+    } else { char tt[MDB_STR]; dn_copy(tt, sizeof tt, q->title); lv_label_set_text(t, tt[0] ? tt : "Untitled"); }
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(t, 14, 6); lv_obj_set_size(t, 186, 21);
     lv_obj_set_style_text_font(t, TF(USER_16), 0);
@@ -270,7 +276,22 @@ static void un_rebuild(void){
     g_un_title = NULL;
     lv_obj_clean(g_un_list);
     lv_obj_scroll_to_y(g_un_list, 0, LV_ANIM_OFF);
-    g_un_n = 0; g_un_more = 0; g_un_path[0] = 0; g_un_pos = 0; g_un_retry = 0; g_un_mode = -1; g_un_cast = 0;
+    g_un_n = 0; g_un_more = 0; g_un_path[0] = 0; g_un_pos = 0; g_un_retry = 0; g_un_mode = -1; g_un_cast = 0; g_un_cad = 0;
+    if(cadence_play_active()){                                   /* the Cadence queue: its songs, with Cadence's tags */
+        static cadence_row cr[UN_SHOW + 1];
+        int more = 0, n = cadence_play_rows(cr, UN_SHOW + 1, &more);
+        g_un_cad = 1; g_un_cad_sig = un_cad_sig();
+        if(n <= 0){ un_empty("Nothing playing"); return; }
+        for(int i = 0; i < n; i++){
+            memset(&g_un_rows[i], 0, sizeof g_un_rows[i]);
+            snprintf(g_un_rows[i].title, sizeof g_un_rows[i].title, "%s", cr[i].title);
+            snprintf(g_un_rows[i].artist, sizeof g_un_rows[i].artist, "%s", cr[i].artist);
+            g_un_rows[i].dur_ms = (int)cr[i].dur_ms; g_un_cad_idx[i] = cr[i].index;
+        }
+        g_un_more = more;
+        un_show(n, 0);
+        return;
+    }
     cw *cwk = un_cast_cw();
     if(remote_queue_active()){ un_rebuild_cast(cwk); return; }
     track_state_t st; ipc_get_state(&st);
@@ -298,6 +319,7 @@ static void un_watch_cb(lv_timer_t *t){
     if(screen_current() != SCR_UPNEXT){ un_edit_close(); lv_timer_delete(g_un_watch); g_un_watch = NULL; return; }
     if(g_un_retry && g_un_retries < UN_RETRY){ g_un_retries++; un_rebuild(); return; }
     if(g_un_cast || remote_queue_active()){ if(!un_still_current()){ g_un_retries = 0; un_rebuild(); } return; }   /* Cast: the published view changed (or the source did) */
+    if(g_un_cad || cadence_play_active()){ if(!g_un_cad || un_cad_sig() != g_un_cad_sig) un_rebuild(); return; }
     /* a new track, a new queue row for the same file (CUE), a pos_id that became known, or a new play mode */
     track_state_t st; ipc_get_state(&st);
     if(st.path_seq != g_un_seq || st.pos_id != g_un_pos || ui_play_mode_now() != g_un_mode){ g_un_retries = 0; un_rebuild(); }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 /* Cadence on the Disc: the library cache. See cadence_store.h. */
+#include "dispname.h"
 #include "cadence_store.h"
 #include "sqlite3.h"
 #include <pthread.h>
@@ -230,7 +231,8 @@ static int list_add(cst_list *l, char type, const char *key, const char *title, 
         int *c = realloc(l->count, sizeof(int) * (size_t)nc); if(!c) return -1; l->count = c;
         l->cap = nc;
     }
-    int ok = arena_put(l, key), ot = arena_put(l, title), os = arena_put(l, sub);
+    char shown[CAD_TXT]; dn_copy(shown, sizeof shown, title ? title : "");   /* a title that is a file name: no extension */
+    int ok = arena_put(l, key), ot = arena_put(l, shown), os = arena_put(l, sub);
     if(ok < 0 || ot < 0 || os < 0) return -1;
     l->type[l->n] = type; l->key[l->n] = ok; l->title[l->n] = ot; l->sub[l->n] = os; l->dur[l->n] = (float)dur; l->count[l->n] = count;
     l->n++;
@@ -327,7 +329,7 @@ int cst_song_get(const char *key, cst_song *s){
     if(g_db && sqlite3_prepare_v2(g_db, "SELECT key,title,artist,album,album_artist,art,fmt,dur,size,track,liked FROM song WHERE key=?1", -1, &st, NULL) == SQLITE_OK){
         sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
         if(sqlite3_step(st) == SQLITE_ROW){
-            snprintf(s->key, sizeof s->key, "%s", col(st, 0)); snprintf(s->title, sizeof s->title, "%s", col(st, 1));
+            snprintf(s->key, sizeof s->key, "%s", col(st, 0)); snprintf(s->title, sizeof s->title, "%s", col(st, 1)); dn_strip_audio_ext(s->title);
             snprintf(s->artist, sizeof s->artist, "%s", col(st, 2)); snprintf(s->album, sizeof s->album, "%s", col(st, 3));
             snprintf(s->album_artist, sizeof s->album_artist, "%s", col(st, 4)); snprintf(s->art, sizeof s->art, "%s", col(st, 5));
             snprintf(s->fmt, sizeof s->fmt, "%s", col(st, 6)); s->dur = sqlite3_column_double(st, 7); s->size = sqlite3_column_int64(st, 8);

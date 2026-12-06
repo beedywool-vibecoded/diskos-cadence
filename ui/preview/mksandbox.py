@@ -65,7 +65,7 @@ SONGS += [(t, a, al, 30, st, f) for t, a, al, st, f in (
     ('Love Letter ラブレター (Remix)', 'Neko Lights ネコライツ', 'Tokyo Drift 東京ドリフト', 'sunset', 'flac'),
     ('שיר לילה', 'Noa Levi', 'Night Songs', None, 'mp3'),
     ('नीली रात', 'Asha Varma', 'Monsoon', None, 'mp3'))]
-COVERS = 4   # the sandbox's version: a sandbox made with older covers or fewer songs is remade (songs, covers, database)
+COVERS = 5   # the sandbox's version: a sandbox made with older covers or fewer songs is remade (songs, covers, database)
 
 
 def cover(path, style):
@@ -169,6 +169,27 @@ def main():
             song_file(f, title, artist, album, track[album], sec, art, fmt)
         rows.append('\t'.join(['/tmp/sdcard/Music/%s/%s/%s' % (artist, album, name), title, artist, album,
                                str(sec * 1000), str(i + 1)]))
+    # Files with no tags at all: the title falls back to the file name, which is shown without its extension (owner
+    # rule); the fake player reports the file name as the title, as the stock one does for an untagged file. Plus what
+    # must never be a song: a playlist file and a corrupt, a truncated and an empty "MP3".
+    loose = os.path.join(music, 'Loose Files')
+    os.makedirs(loose, exist_ok=True)
+    n0 = len(SONGS)
+    for k, (name, sec) in enumerate((('Morning Walk.mp3', 21), ('field recording 03.FLAC', 17), ('v2.0 final mix.opus', 19))):
+        f = os.path.join(loose, name)
+        if not os.path.exists(f):
+            ext = name.rsplit('.', 1)[1].lower()
+            codec = {'mp3': ['-c:a', 'libmp3lame', '-b:a', '32k'], 'flac': ['-c:a', 'flac'], 'opus': ['-c:a', 'libopus', '-b:a', '32k']}[ext]
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-t', str(sec), '-i', 'anullsrc=r=48000:cl=stereo',
+                            '-map_metadata', '-1'] + codec + ['-f', {'mp3': 'mp3', 'flac': 'flac', 'opus': 'ogg'}[ext], f], check=True)
+        rows.append('\t'.join(['/tmp/sdcard/Music/Loose Files/' + name, name, '', '', str(sec * 1000), str(n0 + k + 1)]))
+    write(root, 'tmp/sdcard/Music/Loose Files/Road Mix.m3u', '#EXTM3U\nMorning Walk.mp3\nfield recording 03.FLAC\n')
+    with open(os.path.join(loose, 'Broken.mp3'), 'wb') as f:
+        f.write(bytes((i * 37 + 11) & 0xFF for i in range(4096)))     # not audio at all
+    good = os.path.join(loose, 'Morning Walk.mp3')
+    with open(good, 'rb') as g, open(os.path.join(loose, 'Cut Short.mp3'), 'wb') as f:
+        f.write(g.read()[:3000])                                       # a download that stopped
+    open(os.path.join(loose, 'Empty.mp3'), 'wb').close()
     write(root, 'preview/songs.tsv', '\n'.join(rows) + '\n')
 
     # A V2.57 Disc: firmware version, the card mounted, battery, backlight, no audio running yet.

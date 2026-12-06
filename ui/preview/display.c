@@ -24,6 +24,7 @@
 #include <string.h>
 #include <time.h>
 #include <zlib.h>
+#include <sqlite3.h>
 
 #define W 360
 #define H 360
@@ -112,7 +113,7 @@ static void parse_input(const char *s){
         step_t st = {0}; char kind[8] = "";
         int used = 0;
         if(sscanf(s, " %u %7s %d %d%n", &st.at, kind, &st.x1, &st.y1, &used) >= 4){
-            st.kind = !strcmp(kind, "drag") ? 1 : !strcmp(kind, "hold") ? 2 : 0;
+            st.kind = !strcmp(kind, "drag") ? 1 : !strcmp(kind, "hold") ? 2 : !strcmp(kind, "key") ? 3 : 0;   /* key: "<ms> key <char> 0" */
             if(st.kind == 1){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
             if(st.kind == 2 && sscanf(s + used, " %d", &st.x2) != 1) st.x2 = 1000;
             g_steps[g_nsteps++] = st;
@@ -127,6 +128,7 @@ static void ptr_read(lv_indev_t *in, lv_indev_data_t *data){
         /* (hold: pressed at one place for its given ms, 1000 by default: past LVGL's long-press time) */
         for(int i = 0; i < g_nsteps; i++){
             step_t *s = &g_steps[i];
+            if(s->kind == 3){ if(t >= s->at && !s->y2){ s->y2 = 1; fake_player_key(s->x1); } continue; }   /* a Disc button, once */
             uint32_t len = s->kind == 2 ? (uint32_t)s->x2 : s->kind ? 300 : 80;
             if(t >= s->at && t < s->at + len){
                 float k = s->kind == 1 ? (float)(t - s->at) / len : 0;
@@ -178,9 +180,16 @@ static void events_cb(lv_timer_t *t){
 }
 /* The sandbox has no player database (on a Disc the stock player made one): index the sample songs once with the
  * UI's own scanner, as a Settings rescan would, so the library, covers and album-art accents are real. */
+static int have_songs(void){   /* the fake player makes song.db for its playlist tables: look for the SONG table */
+    sqlite3 *d = NULL; sqlite3_stmt *q = NULL; int r = 0;
+    if(sqlite3_open_v2("/usr/data/fiio/db/song.db", &d, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK
+       && sqlite3_prepare_v2(d, "SELECT 1 FROM SONG LIMIT 1", -1, &q, NULL) == SQLITE_OK) r = sqlite3_step(q) == SQLITE_ROW;
+    sqlite3_finalize(q); sqlite3_close(d);
+    return r;
+}
 static void scan_cb(lv_timer_t *t){
     static int tries;
-    if(access("/usr/data/fiio/db/song.db", F_OK) == 0 || ++tries > 60){ lv_timer_delete(t); return; }
+    if(have_songs() || ++tries > 60){ lv_timer_delete(t); return; }
     if(!scanner_active() && scanner_start() == 0){ fprintf(stderr, "[preview] indexing the sample songs\n"); lv_timer_delete(t); }
 }
 void ui_header_probe(void);

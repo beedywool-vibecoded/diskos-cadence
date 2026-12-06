@@ -18,8 +18,8 @@ playstate_test: ../playstate.c playstate_test.c ../playstate.h
 m3_color_test: ../m3_color.c m3_color_test.c ../m3_color.h m3_color_vectors.h
 	$(CC) $(CFLAGS) -I.. ../m3_color.c m3_color_test.c -lm -o $@
 
-cadence_test: ../cadence_proto.c cadence_test.c ../cadence_proto.h
-	$(CC) $(CFLAGS) -I.. ../cadence_proto.c cadence_test.c -o $@
+cadence_test: ../cadence_proto.c ../dispname.c cadence_test.c ../cadence_proto.h ../dispname.h
+	$(CC) $(CFLAGS) -I.. ../cadence_proto.c ../dispname.c cadence_test.c -o $@
 
 .PHONY: run clean
 run: config_test playstate_test m3_color_test cadence_test

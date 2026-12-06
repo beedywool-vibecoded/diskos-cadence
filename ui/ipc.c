@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include "jsmn.h"
+#include "dispname.h"
 
 static mqd_t g_rx=(mqd_t)-1, g_tx=(mqd_t)-1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1355,13 +1356,55 @@ unsigned ipc_resume_playing_report(void){
     pthread_mutex_unlock(&g_recov_mu);
     return serial;
 }
+/* What the Disc shows for the track (owner rules): a song the UI started with known tags (a Cadence song from its
+ * catalog) shows those tags, whatever the player read from the file (a hash-named cache file, Opus tags it cannot
+ * read); any other title that is a file name loses its audio extension. Applied to every copy handed out, so Now
+ * Playing, Home, Up Next, toasts and the state reports agree; the player's own title stays in g_stock_title. */
+static pthread_mutex_t g_ov_mu=PTHREAD_MUTEX_INITIALIZER;
+static struct { char path[TRACK_PATH_MAX], title[IPC_TITLE_CAPACITY], artist[160], album[160]; long dur; } g_ov;
+void ipc_set_track_override(const char *path, const char *title, const char *artist, const char *album, long dur_ms){
+    pthread_mutex_lock(&g_ov_mu);
+    if(!path || !*path) memset(&g_ov,0,sizeof g_ov);
+    else {
+        snprintf(g_ov.path,sizeof g_ov.path,"%s",path);
+        snprintf(g_ov.title,sizeof g_ov.title,"%s",title?title:"");
+        snprintf(g_ov.artist,sizeof g_ov.artist,"%s",artist?artist:"");
+        snprintf(g_ov.album,sizeof g_ov.album,"%s",album?album:"");
+        g_ov.dur=dur_ms;
+    }
+    pthread_mutex_unlock(&g_ov_mu);
+}
+int ipc_track_override_path(char *out, size_t cap){
+    pthread_mutex_lock(&g_ov_mu); snprintf(out,cap,"%s",g_ov.path); pthread_mutex_unlock(&g_ov_mu);
+    return out[0]!=0;
+}
+static void overlay(track_state_t *o){
+    if(!o->have_track) return;
+    int done=0;
+    pthread_mutex_lock(&g_ov_mu);
+    if(g_ov.path[0] && !strcmp(o->path,g_ov.path)){
+        if(g_ov.title[0]) snprintf(o->title,sizeof o->title,"%s",g_ov.title);
+        snprintf(o->artist,sizeof o->artist,"%s",g_ov.artist);
+        snprintf(o->album,sizeof o->album,"%s",g_ov.album);
+        /* a growing (streamed) file can make the player's length short; the catalog's is the song's */
+        if(g_ov.dur>0 && (o->duration_ms<=0 || labs(o->duration_ms-g_ov.dur)>5000)) o->duration_ms=g_ov.dur;
+        o->title_ready=1; done=g_ov.title[0]!=0;
+    }
+    pthread_mutex_unlock(&g_ov_mu);
+    if(!done) dn_strip_audio_ext(o->title);
+}
 void ipc_get_state(track_state_t*out){
+    pthread_mutex_lock(&g_mu); *out=g_state; pthread_mutex_unlock(&g_mu);
+    overlay(out);
+}
+void ipc_get_raw_state(track_state_t*out){
     pthread_mutex_lock(&g_mu); *out=g_state; pthread_mutex_unlock(&g_mu);
 }
 void ipc_get_title_event(ipc_title_event *out){
     pthread_mutex_lock(&g_mu);
     out->state=g_state; strcpy(out->player_title,g_stock_title); out->evidence_revision=g_title_revision;
     pthread_mutex_unlock(&g_mu);
+    overlay(&out->state);
 }
 int ipc_publish_title(ipc_title_event *event, const char *title, int freeze){
     pthread_mutex_lock(&g_mu);

@@ -1959,18 +1959,23 @@ static void *art_worker(void *arg)
         }
         else {
             ui_decode_lock();
-            rc = job.online_only ? -1 : artcache_resolve(job.track, job.out, job.tout, job.bout,
-                                                       1, my_gen, &job.known, &job.resolution);
-            if(rc == ART_ID_REUSED){ job.reuse = 1; rc = 0; }
-            if(job.resolution.state == ART_PRESENT)
-                artcache_accent_key(&job.resolution.picture,fp0,sizeof fp0);
-            char np[300];
-            /* a Cadence song (streamed or synced) without a picture of its own: its server's cover, kept on the card */
-            if(rc != 0 && rc != -2 && cadence_cover_for_path(job.track, np, sizeof np)){
+            char np[300], ck[CAD_KEY_MAX];
+            /* a Cadence song (streamed or synced): its catalog's cover first, kept on the card (decoded from that file,
+             * never from a stream file still growing, whose changing size makes every read look superseded); the
+             * file's own picture only when Cadence has none */
+            int cad_song = cadence_key_for_path(job.track, ck, sizeof ck);
+            rc = -1;
+            if(cad_song && !job.online_only && cadence_cover_for_path(job.track, np, sizeof np)){
                 rc = art_make_all_ex_gen(np, job.out, job.tout, job.bout, 1, my_gen);
                 from_net = from_cad = rc == 0;
             }
-            if(rc != 0 && rc != -2 && job.online && netart_have(job.artist, job.album, job.title, np, sizeof np)){
+            if(rc != 0 && rc != -2 && !job.online_only && (!cad_song || cadence_file_whole(job.track))){
+                rc = artcache_resolve(job.track, job.out, job.tout, job.bout, 1, my_gen, &job.known, &job.resolution);
+                if(rc == ART_ID_REUSED){ job.reuse = 1; rc = 0; }
+                if(job.resolution.state == ART_PRESENT)
+                    artcache_accent_key(&job.resolution.picture,fp0,sizeof fp0);
+            }
+            if(rc != 0 && rc != -2 && job.online && !cad_song && netart_have(job.artist, job.album, job.title, np, sizeof np)){
                 if(netart_touch(np)){
                     rc = art_make_all_ex_gen(np, job.out, job.tout, job.bout, 1, my_gen);
                     from_net = rc == 0;
@@ -2628,7 +2633,8 @@ void ui_art_poll(lv_timer_t *t)
     else {
         clear_art_state();
         /* no cover of its own: look it up online in the background (Settings > Library > Online Album Art) */
-        if(rc != -2 && res.online && cfg_get_int("online_art", 0) && strcmp(res.art_key, want_art_key) == 0){
+        char ck[CAD_KEY_MAX];
+        if(rc != -2 && res.online && cfg_get_int("online_art", 0) && strcmp(res.art_key, want_art_key) == 0 && !cadence_key_for_path(res.track, ck, sizeof ck)){
             if(wifi_connectivity() == 1) netart_request(res.track, res.artist, res.album, res.title);
             else g_art_wait_network = 1;
         }

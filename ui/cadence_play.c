@@ -18,6 +18,7 @@
 #include "musicdb.h"
 #include "scanner.h"
 #include "system.h"
+#include "theme.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,9 @@ extern atomic_int g_cadence_rescan;
 #define QMAX CAD_QUEUE_MAX
 typedef struct { char key[CAD_KEY_MAX], title[CAD_TXT], artist[CAD_TXT], album[CAD_TXT], art[128]; double dur; } pitem;
 static pitem *Q; static int qn, qi;
-enum { PS_IDLE = 0, PS_WAIT_FILE, PS_STARTING, PS_OWNED };
+/* PS_WAIT_FILE: the song's bytes are on their way; PS_STALL: the player ran out of a streamed part and waits for
+ * more (it is started again at the same place); PS_SEEK_WAIT: a seek beyond the part waits for its bytes */
+enum { PS_IDLE = 0, PS_WAIT_FILE, PS_STARTING, PS_OWNED, PS_STALL, PS_SEEK_WAIT };
 static int ps;
 static char cur_path[TRACK_PATH_MAX];
 static int64_t ps_deadline;
@@ -54,6 +57,10 @@ static double pend_seek; static int pend_play = 1;
 static char pend_ack[64];
 static int user_paused, user_skip;
 static long last_pos_ms, last_dur_ms;
+/* end-of-song evidence for the current item (cad_end_check) */
+static long it_max_pos; static int64_t it_started, it_idle_since, it_played, it_tick;
+static long seek_wait_ms;
+static int64_t t_asked;                                /* when the item was asked for (time to first audio) */
 static int64_t now_mono(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int64_t now_real(void){ struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
@@ -65,20 +72,19 @@ static void fill_item(pitem *it, const char *key){
         snprintf(it->title, sizeof it->title, "%s", s.title); snprintf(it->artist, sizeof it->artist, "%s", s.artist);
         snprintf(it->album, sizeof it->album, "%s", s.album); snprintf(it->art, sizeof it->art, "%s", s.art);
         it->dur = s.dur;
-    } else {
-        const char *c = strchr(key, ':');
-        snprintf(it->title, sizeof it->title, "%s", c ? c + 1 : key);
-    }
+    } else snprintf(it->title, sizeof it->title, "%s", "Unknown song");   /* never the key or a file name */
 }
 static int ensure_q(void){ if(!Q) Q = calloc(QMAX, sizeof *Q); return Q != NULL; }
 static void finish_ack(int ok, const char *code){
     if(pend_ack[0]){ cadence_post_ack(pend_ack, ok, code); pend_ack[0] = 0; }
 }
+static void go_idle(void){ ps = PS_IDLE; cadence_stream_want(NULL, NULL, NULL, NULL, NULL, NULL); }
 static void go_item(int i, double seek, int play){
-    if(i < 0 || i >= qn){ ps = PS_IDLE; cadence_stream_want(NULL, NULL); return; }
+    if(i < 0 || i >= qn){ go_idle(); return; }
     qi = i; ps = PS_WAIT_FILE; pend_seek = seek; pend_play = play; user_paused = 0;
     ps_deadline = now_mono() + 120000;
     cur_path[0] = 0;
+    t_asked = now_mono();
 }
 /* start a queue (the browse screens and remote play); 1 = taken */
 int cadence_play_keys(const char *const *keys, int n, int start, double position, int playing){
@@ -102,11 +108,29 @@ static void queue_add(char (*keys)[CAD_KEY_MAX], int n, int at_end){
     }
 }
 int cadence_play_active(void){ return ps != PS_IDLE; }
+int cadence_play_buffering(void){ return ps == PS_WAIT_FILE || ps == PS_STALL || ps == PS_SEEK_WAIT; }
+/* Up Next while the Cadence queue plays: rows from the current song on */
+int cadence_play_rows(cadence_row *out, int cap, int *more){
+    if(ps == PS_IDLE || !Q){ if(more) *more = 0; return 0; }
+    int n = 0;
+    for(int i = qi; i < qn && n < cap; i++, n++){
+        snprintf(out[n].title, sizeof out[n].title, "%s", Q[i].title); snprintf(out[n].artist, sizeof out[n].artist, "%s", Q[i].artist);
+        out[n].dur_ms = (long)(Q[i].dur * 1000); out[n].index = i;
+    }
+    if(more) *more = qn - qi - n;
+    return n;
+}
+int cadence_play_jump(int index){
+    if(ps == PS_IDLE || index < 0 || index >= qn) return 0;
+    if(index == qi) return 1;
+    user_skip = 1; go_item(index, 0, 1);
+    return 1;
+}
 /* next / previous while the Cadence queue plays; 1 = handled */
 int cadence_play_transport(int next){
     if(ps == PS_IDLE) return 0;
     user_skip = 1;
-    if(next){ if(qi + 1 < qn) go_item(qi + 1, 0, 1); else { ui_transport_command("0201000C0000"); ps = PS_IDLE; } return 1; }
+    if(next){ if(qi + 1 < qn) go_item(qi + 1, 0, 1); else { ui_transport_command("0201000C0000"); go_idle(); } return 1; }
     if(last_pos_ms > 3000 || qi == 0){ ui_seek_to(0); return 1; }
     go_item(qi - 1, 0, 1);
     return 1;
@@ -114,37 +138,80 @@ int cadence_play_transport(int next){
 /* a play / pause tap on any screen: a pause by the person is not a song's end */
 void cadence_play_note_toggle(void){ if(ps == PS_OWNED) user_paused = ui_is_playing(); }
 
+/* the streamed part holds enough from byte `at` for the player to go on without running dry */
+static int part_ready(const cadence_stream_st *s, const pitem *it, int64_t at, double lead){
+    if(s->complete) return 1;
+    if(!s->active || s->total <= 0) return 0;
+    int64_t need = cad_stream_need(s->total, it->dur, s->rate, at, lead);
+    return cad_ranges_end_from(&s->have, at) >= need;
+}
+/* the seek hook (main.c ui_seek_to): a seek beyond the part of a streamed song waits for its bytes; 1 = deferred */
+int cadence_play_seek_hook(long ms){
+    if((ps != PS_OWNED && ps != PS_SEEK_WAIT) || qi >= qn) return 0;
+    cadence_stream_st s;
+    if(!cadence_stream_status(Q[qi].key, &s) || s.complete || strcmp(s.path, cur_path)) return 0;
+    int64_t b = cad_stream_byte_at(s.total, Q[qi].dur, ms / 1000.0);
+    if(part_ready(&s, &Q[qi], b, 2)){ if(ps == PS_SEEK_WAIT) ps = PS_OWNED; return 0; }
+    LOG("seek to %ld ms: byte %lld is not here yet, asking for it", ms, (long long)b);
+    cadence_stream_seek(Q[qi].key, b);
+    ps = PS_SEEK_WAIT; seek_wait_ms = ms; ps_deadline = now_mono() + 60000;
+    return 1;
+}
+
 static void stream_hint(void){
-    char path[CAD_PATH_MAX], now_k[CAD_KEY_MAX] = "", next_k[CAD_KEY_MAX] = "";
-    if(ps != PS_IDLE && qi < qn && !cadence_synced_path(Q[qi].key, path, sizeof path)) snprintf(now_k, sizeof now_k, "%s", Q[qi].key);
-    if(ps != PS_IDLE && qi + 1 < qn && !cadence_synced_path(Q[qi + 1].key, path, sizeof path)) snprintf(next_k, sizeof next_k, "%s", Q[qi + 1].key);
-    cadence_stream_want(now_k[0] ? now_k : NULL, next_k[0] ? next_k : NULL);
+    char path[CAD_PATH_MAX];
+    const pitem *now = NULL, *next = NULL;
+    if(ps != PS_IDLE && qi < qn && !cadence_synced_path(Q[qi].key, path, sizeof path)) now = &Q[qi];
+    if(ps != PS_IDLE && qi + 1 < qn && !cadence_synced_path(Q[qi + 1].key, path, sizeof path)) next = &Q[qi + 1];
+    cadence_stream_want(now ? now->key : NULL, now ? now->title : NULL, now ? now->artist : NULL,
+                        next ? next->key : NULL, next ? next->title : NULL, next ? next->artist : NULL);
     static char prepared[CAD_KEY_MAX];
-    if(next_k[0] && strcmp(prepared, next_k)){ const char *k[1] = { next_k }; cadence_prepare(k, 1); snprintf(prepared, sizeof prepared, "%s", next_k); }
+    if(next && strcmp(prepared, next->key)){ const char *k[1] = { next->key }; cadence_prepare(k, 1); snprintf(prepared, sizeof prepared, "%s", next->key); }
+}
+static int start_file(const char *path, double seek_s, int play, int new_play){
+    const pitem *it = &Q[qi];
+    ipc_set_track_override(path, it->title, it->artist, it->album, (long)(it->dur * 1000));
+    if(!ui_play_cadence_file(path, it->title, it->artist, it->album, (long)(it->dur * 1000))) return 0;
+    snprintf(cur_path, sizeof cur_path, "%s", path);
+    if(new_play) tr_restart = 1;   /* a stall restart goes on with the same play */
+    pend_seek = seek_s; pend_play = play;
+    ps = PS_STARTING; ps_deadline = now_mono() + 15000;
+    return 1;
+}
+static void next_or_stop(const char *why){
+    LOG("queue: song %d of %d ended (%s)", qi + 1, qn, why);
+    if(qi + 1 < qn) go_item(qi + 1, 0, 1);
+    else { LOG("queue: the end"); go_idle(); }
 }
 static void queue_tick(void){
     if(ps == PS_IDLE) return;
     track_state_t st; ipc_get_state(&st);
+    int64_t t = now_mono();
     if(ps == PS_WAIT_FILE){
         char path[CAD_PATH_MAX], code[32];
+        cadence_stream_st ss;
         int ok = cadence_synced_path(Q[qi].key, path, sizeof path) || cadence_stream_ready(Q[qi].key, path, sizeof path);
+        if(!ok && cadence_stream_status(Q[qi].key, &ss) && ss.active){
+            int64_t at = cad_stream_byte_at(ss.total, Q[qi].dur, pend_seek);
+            if(at > 0 && cad_ranges_end_from(&ss.have, at) == at) cadence_stream_seek(Q[qi].key, at);   /* a remote play at a position */
+            if(part_ready(&ss, &Q[qi], at, 3)){ ok = 1; snprintf(path, sizeof path, "%s", ss.path); }
+            if(ss.have_from0 > 0) ps_deadline = t + 120000;   /* bytes are coming: no time-out while they do */
+        }
         if(ok){
-            if(ui_play_cadence_file(path, Q[qi].title, Q[qi].artist, Q[qi].album, (long)(Q[qi].dur * 1000))){
-                snprintf(cur_path, sizeof cur_path, "%s", path);
-                tr_restart = 1;
-                ps = PS_STARTING; ps_deadline = now_mono() + 15000;
-            } else { LOG("play: the player refused %s", path); finish_ack(0, "busy"); ps = PS_IDLE; }
+            if(start_file(path, pend_seek, pend_play, 1))
+                LOG("play %d/%d after %lld ms (%s)", qi + 1, qn, (long long)(t - t_asked), cadence_file_whole(path) ? "whole file" : "part");
+            else { LOG("play: the player refused %s", path); finish_ack(0, "busy"); go_idle(); }
             return;
         }
         cadence_status s; cadence_status_get(&s);
-        if(!s.linked){ ui_toast("Link this Disc to Cadence first."); finish_ack(0, "not_found"); ps = PS_IDLE; return; }
-        if(!s.wifi){ ui_toast("Connect to Wi-Fi to play this song."); finish_ack(0, "offline_source"); ps = PS_IDLE; return; }
-        if(cadence_stream_failed(Q[qi].key, code, sizeof code) || now_mono() > ps_deadline){
+        if(!s.linked){ ui_toast("Link this Disc to Cadence first."); finish_ack(0, "not_found"); go_idle(); return; }
+        if(!s.wifi){ ui_toast("Connect to Wi-Fi to play this song."); finish_ack(0, "offline_source"); go_idle(); return; }
+        if(cadence_stream_failed(Q[qi].key, code, sizeof code) || t > ps_deadline){
             int gone = !strcmp(code, "not_found");
             ui_toast(gone ? "This song is no longer in Cadence." : !strcmp(code, "card_full") ? "Card full: couldn't load the song."
                      : !strcmp(code, "card") ? "The card is busy. Try again." : "Can't reach Cadence.");
             finish_ack(0, gone ? "not_found" : "offline_source");
-            if(gone && qi + 1 < qn) go_item(qi + 1, 0, 1); else ps = PS_IDLE;
+            if(gone && qi + 1 < qn) go_item(qi + 1, 0, 1); else go_idle();
         }
         return;
     }
@@ -152,23 +219,61 @@ static void queue_tick(void){
     if(ps == PS_STARTING){
         if(ours && st.player_confirmed && !st.provisional){
             ps = PS_OWNED; last_pos_ms = 0; last_dur_ms = st.duration_ms;
+            it_max_pos = 0; it_started = it_tick = t; it_idle_since = 0; it_played = 0;
             if(pend_seek > 1) ui_seek_to((long)(pend_seek * 1000));
             if(!pend_play){ ui_transport_command("0201000C0000"); user_paused = 1; }
+            if(t_asked){ LOG("first audio %lld ms after the tap", (long long)(t - t_asked)); t_asked = 0; }
             finish_ack(1, NULL);
-        } else if(now_mono() > ps_deadline){
+        } else if(t > ps_deadline){
             LOG("play: no start in 15 s (track %d confirmed %d provisional %d path %s)", st.have_track, st.player_confirmed, st.provisional, st.path);
-            ui_toast("Couldn't play that song"); finish_ack(0, "busy"); ps = PS_IDLE; }
+            ui_toast("Couldn't play that song"); finish_ack(0, "busy"); go_idle(); }
         return;
     }
-    /* PS_OWNED */
-    if(st.have_track && !ours && st.player_confirmed){ ps = PS_IDLE; cadence_stream_want(NULL, NULL); return; }   /* something else plays now */
-    if(ours){ if(st.position_ms >= 0) last_pos_ms = st.position_ms; if(st.duration_ms > 0) last_dur_ms = st.duration_ms; }
-    long dur = last_dur_ms > 0 ? last_dur_ms : (long)(Q[qi].dur * 1000);
-    int at_end = dur > 0 && last_pos_ms >= dur - 2000;
-    if(!ui_is_playing() && !user_paused && (at_end || !st.have_track)){
-        if(qi + 1 < qn) go_item(qi + 1, 0, 1);
-        else ps = PS_IDLE;
+    /* PS_OWNED, PS_STALL, PS_SEEK_WAIT */
+    if(st.have_track && !ours && st.player_confirmed && ps != PS_STALL){ LOG("queue: another song plays, the queue lets go"); go_idle(); return; }
+    cadence_stream_st ss; int part = cadence_stream_status(Q[qi].key, &ss) && !ss.complete && !strcmp(ss.path, cur_path);
+    if(ps == PS_SEEK_WAIT){
+        int64_t b = cad_stream_byte_at(ss.total, Q[qi].dur, seek_wait_ms / 1000.0);
+        if(!part || part_ready(&ss, &Q[qi], b, 2)){ ps = PS_OWNED; LOG("seek: the bytes are here"); ui_seek_to(seek_wait_ms); }
+        else if(t > ps_deadline){ ps = PS_OWNED; ui_toast("Can't reach Cadence."); }
+        return;
     }
+    if(ps == PS_STALL){
+        int64_t b = cad_stream_byte_at(ss.total, Q[qi].dur, last_pos_ms / 1000.0);
+        if(!part || part_ready(&ss, &Q[qi], b, 4)){
+            LOG("stall: going on at %ld ms", last_pos_ms);
+            if(!start_file(cur_path, last_pos_ms > 1500 ? (last_pos_ms - 1000) / 1000.0 : 0, 1, 0)){ ui_toast("Couldn't play that song"); go_idle(); }
+            return;
+        }
+        char code[32];
+        if(cadence_stream_failed(Q[qi].key, code, sizeof code) || t > ps_deadline){ ui_toast("Can't reach Cadence."); go_idle(); }
+        return;
+    }
+    int playing = ui_is_playing();
+    if(ours){
+        if(st.position_ms >= 0) last_pos_ms = st.position_ms;
+        if(st.duration_ms > 0) last_dur_ms = st.duration_ms;
+        if(st.position_ms > it_max_pos) it_max_pos = st.position_ms;
+    }
+    if(!user_paused) it_played += t - it_tick;
+    it_tick = t;
+    if(playing) it_idle_since = 0; else if(!it_idle_since) it_idle_since = t;
+    long dur = Q[qi].dur > 0 ? (long)(Q[qi].dur * 1000) : last_dur_ms;
+    /* a streamed part ran out under the player: wait for more and go on where it stopped */
+    if(part && !playing && !user_paused && it_idle_since && t - it_idle_since >= 1200){
+        int64_t b = cad_stream_byte_at(ss.total, Q[qi].dur, it_max_pos / 1000.0);
+        int64_t held = cad_ranges_end_from(&ss.have, 0);
+        if(b + 65536 >= held && held < ss.total){
+            if(it_max_pos > last_pos_ms) last_pos_ms = it_max_pos;
+            LOG("stall at %ld ms: %lld of %lld bytes here", last_pos_ms, (long long)held, (long long)ss.total);
+            ps = PS_STALL; ps_deadline = t + 120000;
+            return;
+        }
+    }
+    cad_end_in e = { dur, it_max_pos, st.position_ms, playing, st.have_track, ours,
+                     it_idle_since ? (long)(t - it_idle_since) : 0, (long)it_played, user_paused };
+    int why = cad_end_check(&e);
+    if(why) next_or_stop(cad_end_name(why));
 }
 
 /* ================================================================ play tracker */
@@ -382,48 +487,38 @@ static void command_tick(void){
     free(js);
 }
 
-/* ================================================================ rescan and song.db playlists (6.6 step 5) */
+/* ================================================================ the Library is the person's own files
+ * (owner decision): synced songs are not scanned (scanner.c asks cadence_scan_excluded) and no diskOS playlist is
+ * made for Cadence's lists. A song.db from before (Cadence rows, playlist files indexed as songs, the playlists an
+ * earlier build made) is cleaned once: the old lists are deleted, and a scan removes the rows. */
 #define PL_MAP CADENCE_DATA_DIR "/playlists.tsv"
 #define PL_PENDING CADENCE_DATA_DIR "/playlists.pending"
-static void apply_playlists(void){
-    FILE *f = fopen(PL_PENDING, "r");
-    if(!f) return;
-    /* the lists diskOS made for Cadence last time: name -> id (only those are replaced or removed) */
-    char (*names)[MDB_STR] = calloc(64, MDB_STR); long ids[64]; int nmap = 0;
+static void drop_old_playlists(void){
     FILE *m = fopen(PL_MAP, "r");
-    char line[600];
-    if(m && names){ while(nmap < 64 && fgets(line, sizeof line, m)){ char *t = strchr(line, '\t'); if(!t) continue; *t = 0; ids[nmap] = atol(t + 1); snprintf(names[nmap++], MDB_STR, "%s", line); } }
-    if(m) fclose(m);
-    char (*user)[MDB_STR] = calloc(256, MDB_STR); long uids[256];
-    int nuser = user ? mdb_playlists(user, uids, 256) : 0;
-    for(int i = 0; i < nmap; i++) mdb_playlist_delete(ids[i]);
-    char out[64 * 160]; size_t o = 0;
-    char *buf = malloc(256 * 1024);
-    while(buf && names && fgets(buf, 256 * 1024, f)){
-        buf[strcspn(buf, "\n")] = 0;
-        char *save, *name = strtok_r(buf, "\t", &save);
-        if(!name || !name[0]) continue;
-        char nm[MDB_STR]; snprintf(nm, sizeof nm, "%s", name);
-        for(int u = 0; u < nuser; u++){
-            int ours = 0;
-            for(int k = 0; k < nmap; k++) if(uids[u] == ids[k]) ours = 1;
-            if(!ours && !strcasecmp(user[u], nm)){ snprintf(nm, sizeof nm, "%.*s (Cadence)", MDB_STR - 12, name); break; }   /* a name clash with the person's list */
-        }
-        long pid = mdb_playlist_create(nm);
-        if(pid <= 0) continue;
-        for(char *p = strtok_r(NULL, "\t", &save); p; p = strtok_r(NULL, "\t", &save)) mdb_playlist_add_song(pid, p);
-        if(o + strlen(nm) + 24 < sizeof out) o += (size_t)snprintf(out + o, sizeof out - o, "%s\t%ld\n", nm, pid);
+    if(m){
+        char line[600]; int n = 0;
+        while(fgets(line, sizeof line, m)){ char *t = strchr(line, '\t'); if(!t) continue; if(mdb_playlist_delete(atol(t + 1)) >= 0) n++; }
+        fclose(m);
+        LOG("library: removed %d playlist(s) an earlier build made for Cadence", n);
+        unlink(PL_MAP);
     }
-    fclose(f);
-    free(buf); free(names); free(user);
-    FILE *w = fopen(PL_MAP ".tmp", "w");
-    if(w){ fwrite(out, 1, o, w); fflush(w); fsync(fileno(w)); fclose(w); rename(PL_MAP ".tmp", PL_MAP); }
     unlink(PL_PENDING);
 }
 static void rescan_tick(void){
-    static int waiting;
+    static int waiting, checked; static int64_t first;
+    int64_t t = now_mono();
+    if(!first) first = t;
+    if(!checked && t - first > 15000 && !scanner_active()){   /* once, after start-up settled */
+        checked = 1;
+        drop_old_playlists();
+        char dirs[8][CAD_PATH_MAX]; const char *dp[8];
+        int nd = cadence_scan_exclusion_dirs(dirs, 8);
+        for(int i = 0; i < nd; i++) dp[i] = dirs[i];
+        int bad = mdb_count_not_library(dp, nd);
+        if(bad > 0){ LOG("library: %d row(s) are not the Library's (Cadence songs or playlist files): a scan removes them", bad); atomic_store(&g_cadence_rescan, 1); }
+    }
     if(waiting){
-        if(!scanner_active()){ waiting = 0; apply_playlists(); }
+        if(!scanner_active()) waiting = 0;
         return;
     }
     if(!atomic_load(&g_cadence_rescan)) return;
@@ -489,7 +584,47 @@ static void avrcp_tick(void){
     }
 }
 
+/* after a UI restart (or a Cadence file played some other way) the player's track is still a Cadence song: its catalog
+ * tags, never the cache file's name */
+static void meta_tick(void){
+    static char seen[TRACK_PATH_MAX];
+    track_state_t r; ipc_get_raw_state(&r);
+    if(!r.have_track || !r.path[0] || !strcmp(seen, r.path)) return;
+    snprintf(seen, sizeof seen, "%s", r.path);
+    char ov[TRACK_PATH_MAX], key[CAD_KEY_MAX]; cst_song so;
+    if(ipc_track_override_path(ov, sizeof ov) && !strcmp(ov, r.path)) return;
+    if(cadence_key_for_path(r.path, key, sizeof key) && cst_song_get(key, &so))
+        ipc_set_track_override(r.path, so.title, so.artist, so.album, (long)(so.dur * 1000));
+}
+/* the theme's loader while a song waits for its bytes (first bytes, a stall, a seek beyond the part), over any screen */
+static lv_obj_t *g_buf;
+static void buffer_ui_tick(void){
+    int64_t t = now_mono();
+    int want = cadence_play_buffering() && ui_screen_backlight_on() && (ps != PS_WAIT_FILE || t - t_asked > 500);
+    if(!want){ if(g_buf){ lv_obj_delete(g_buf); g_buf = NULL; } return; }
+    if(g_buf) return;
+    g_buf = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(g_buf);
+    lv_obj_set_size(g_buf, 150, 40);
+    lv_obj_align(g_buf, LV_ALIGN_BOTTOM_MID, 0, -34);
+    lv_obj_set_style_radius(g_buf, 20, 0);
+    lv_obj_set_style_bg_color(g_buf, TC(SURFACE_RAISED), 0);
+    lv_obj_set_style_bg_opa(g_buf, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_buf, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *box = lv_obj_create(g_buf);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 32, 32); lv_obj_align(box, LV_ALIGN_LEFT_MID, 8, 0);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    ui_loader(box, 1, 1);
+    lv_obj_t *l = lv_label_create(g_buf);
+    lv_label_set_text(l, "Loading...");
+    lv_obj_set_style_text_font(l, TF(UI_14), 0);
+    lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 48, 0);
+}
 void cadence_play_tick(void){
+    meta_tick();
+    buffer_ui_tick();
     command_tick();
     avrcp_tick();
     queue_tick();

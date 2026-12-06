@@ -2150,6 +2150,38 @@ static void iso_finish(void){
     free(d);
 }
 
+/* Folders holding Cadence's synced songs (cadence.c; weak here so a scanner-only build needs no Cadence): never walked,
+ * and their rows from an earlier scan are removed at the commit (owner decision: the Library is the person's own files). */
+__attribute__((weak)) int cadence_scan_excluded(const char *abs_dir){ (void)abs_dir; return 0; }
+static char g_excluded[8][MAXPATH]; static int g_nexcluded;
+static void excluded_note(const char *path){
+    if(g_nexcluded < 8) snprintf(g_excluded[g_nexcluded++], MAXPATH, "%s", path);
+    fprintf(stderr, "scanner: left out %s (Cadence's synced songs)\n", path);
+}
+/* rows that are not songs (playlists, cue sheets, anything a stock scan or an older build indexed under another
+ * extension) and rows under the folders left out: deleted inside the scan's transaction */
+static int delete_not_library(void){
+    int ok = sqlite3_exec(g_db,
+        "DELETE FROM SONG WHERE PATH LIKE '" SCAN_ROOT "/%' AND COALESCE(IS_CUE,0)=0 AND COALESCE(IS_ISO,0)=0 AND NOT ("
+        "lower(PATH) LIKE '%.mp3' OR lower(PATH) LIKE '%.flac' OR lower(PATH) LIKE '%.wav' OR lower(PATH) LIKE '%.m4a'"
+        " OR lower(PATH) LIKE '%.m4b' OR lower(PATH) LIKE '%.aac' OR lower(PATH) LIKE '%.ogg' OR lower(PATH) LIKE '%.ape'"
+        " OR lower(PATH) LIKE '%.aif' OR lower(PATH) LIKE '%.aiff' OR lower(PATH) LIKE '%.wma' OR lower(PATH) LIKE '%.dsf'"
+        " OR lower(PATH) LIKE '%.dff' OR lower(PATH) LIKE '%.dts' OR lower(PATH) LIKE '%.iso' OR lower(PATH) LIKE '%.opus'"
+        " OR lower(PATH) LIKE '%.oga');", 0, 0, 0) == SQLITE_OK;
+    int gone = sqlite3_changes(g_db);
+    for(int i = 0; ok && i < g_nexcluded; i++){
+        sqlite3_stmt *st;
+        if(sqlite3_prepare_v2(g_db, "DELETE FROM SONG WHERE substr(PATH,1,?2)=?1;", -1, &st, NULL) != SQLITE_OK){ ok = 0; break; }
+        char pre[MAXPATH + 2]; int n = snprintf(pre, sizeof pre, "%s/", g_excluded[i]);
+        sqlite3_bind_text(st, 1, pre, n, SQLITE_STATIC); sqlite3_bind_int(st, 2, n);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        gone += sqlite3_changes(g_db);
+        sqlite3_finalize(st);
+    }
+    if(gone) fprintf(stderr, "scanner: removed %d row(s) that are not the Library's\n", gone);
+    return ok;
+}
+
 /* recursive walk; inserts every audio file found under dir. lstat (not stat) so symlinks
  * are never followed, + a depth cap, so a hostile/looping tree can't run away. */
 static void walk(const char *dir, int depth){
@@ -2195,6 +2227,7 @@ static void walk(const char *dir, int depth){
             }
             g_scan_err = 1; continue;                        /* real I/O/access error -> don't commit a partial index */
         }
+        if(S_ISDIR(st.st_mode) && cadence_scan_excluded(path)){ excluded_note(path); continue; }   /* Cadence's synced songs: Apps > Cadence only */
         if(S_ISDIR(st.st_mode)) walk(path, depth+1);
         else if(S_ISREG(st.st_mode) && is_audio(e->d_name)) upsert_song(path, e->d_name);
         else if(S_ISREG(st.st_mode) && has_ext(e->d_name, ".cue")) cue_note(path);   /* written after the walk (cue_finish) */
@@ -2336,6 +2369,7 @@ static void *scan_thread(void *arg){
                 sqlite3_exec(g_db,"DELETE FROM book_ok;",0,0,0);   /* and an empty real-tags-book set */
                 g_ncues = 0; g_nisos = 0;
                 if(sqlite3_get_autocommit(g_db)) g_scan_err = 1;
+                g_nexcluded = 0;
                 if(!g_scan_err) walk(SCAN_ROOT, 0);
                 if(!g_scan_err) cue_finish();   /* CUE sheets found by the walk -> per-track rows */
                 if(!g_scan_err) iso_finish();   /* SACD images -> per-track rows */
@@ -2361,6 +2395,7 @@ static void *scan_thread(void *arg){
                         "AND PATH NOT IN (SELECT PATH FROM seen) AND " PRUNE_ALLOWED("SONG.PATH") ";";
                     int del_ok = (g_prune_blocked) ? 1
                                                    : (sqlite3_exec(g_db,DEL_ABSENT,0,0,0)==SQLITE_OK);
+                    if(del_ok) del_ok = delete_not_library();
                     /* Relocate the .m4b rows the walk indexed into BOOKS, then remove them from SONG, all
                      * inside this txn so the player never sees a book in the music queue. Only SEEN (present)
                      * books move (never lose a book under a prune-blocked skipped dir); vanished books are

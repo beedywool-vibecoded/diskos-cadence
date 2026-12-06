@@ -53,6 +53,7 @@ int mdb_load_failed(void);   /* 1 if the last mdb_load hit a DB error (BUSY/IOER
 int               mdb_song_count(void);
 const mdb_song_t *mdb_song(int i);
 /* On-demand absolute file path for a song ID (queries the DB). 1 on success. */
+int               mdb_count_not_library(const char *const *dirs, int n);   /* rows a scan removes (not songs, Cadence folders) */
 int               mdb_song_path(int id, char *out, int cap); /* 1 found, 0 absent, -1 retry (output kept) */
 int               mdb_song_id_by_path(const char *path);   /* SONG.ID; 0 if not indexed, -1 if read failed */
 /* On-demand ALBUM for a song ID. 1 if a non-empty album was found. */

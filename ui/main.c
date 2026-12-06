@@ -32,6 +32,7 @@
 #include "controls.h"
 #include "screens.h"
 #include "cadence.h"
+#include "dispname.h"
 #include "modes.h"
 #include "receiver.h"
 #include "device_names_ui.h"
@@ -463,6 +464,7 @@ static int local_playstate(const track_state_t *st){
 }
 
 int ui_seek_to(long ms){
+    if(cadence_play_seek_hook(ms)) return 0;   /* a streamed song: the bytes there are fetched first, then it seeks */
     g_user_seek_target = -1;
     route_loss_invalidate_seek();
     /* A seek drives the player's current (card-backed) track, so it is card access like any other: never
@@ -2255,7 +2257,21 @@ int ui_set_favorite(int on){
  * (else all-songs).  The 1-based position is computed with the player's own
  * ORDER BY so playback lands on the tapped song. */
 /* A song tap: casting, the tapped id must be the one at the start index (cast_select_list); locally the position is enough. */
+/* a tapped row that is not a song the player can open (a playlist or cue sheet a stock scan indexed, a file gone or
+ * empty): refused here, before mq_player is asked to decode it (owner report: an .m3u row stopped the player) */
+static int tap_playable(int id){
+    char p[TRACK_PATH_MAX];
+    if(id <= 0 || mdb_song_path(id, p, sizeof p) != 1) return 1;   /* unknown: the player's own checks */
+    const char *e = dn_audio_ext(p);
+    static const char *const BAD[] = { ".m3u", ".m3u8", ".pls", ".cue", NULL };
+    int bad = !e;
+    for(int i = 0; e && BAD[i]; i++) if(!strcasecmp(e, BAD[i])) bad = 1;
+    if(!bad && !strcasestr(p, ".iso")){ struct stat st; if(stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) bad = 1; }
+    if(bad){ fprintf(stderr, "ui: refused to play %s (not a playable song file)\n", p); ui_toast("Can't play this file."); }
+    return !bad;
+}
 static int ui_play_list_tap(int lt, const char *name, int pos1, int tap_id){
+    if(!tap_playable(tap_id)) return 0;
     return cast_on() ? cast_select_list(lt, name, pos1, tap_id) : ui_play_list(lt, name, pos1);
 }
 static int on_song_play(int id){
@@ -5149,6 +5165,7 @@ int main(int argc, char **argv){
         track_state_t vs; playback_display_state(&vs, &st);   /* 15a: what Now Playing / Home / saver draw (a copy of st while LOCAL) */
         if(!ui_receiver_in_use()) ui_record_play(&vs);
         int vplaying = ui_view_playing(), vchg = playback_view_changed();
+        if(theme_kit()->play_state) theme_kit()->play_state(ui_pp_icon_playing(ui_transport_playing()) && !cadence_play_buffering());
         /* when the backlight is off (deep idle) nothing is visible - skip the whole
          * UI refresh; it catches up on wake (last/ last_playing stay stale). */
         /* playback-start timeout: retire only after a quiet, bounded wait with no stream. */

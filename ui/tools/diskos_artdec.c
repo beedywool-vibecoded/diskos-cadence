@@ -21,8 +21,8 @@
  * compressed, <= 4096 px per side, <= 4,194,304 px total, <= 32 MiB of live allocations for the whole run, plus a
  * process address-space limit. Metadata walking is bounded in bytes, frames/atoms/blocks and nesting depth.
  *
- * Output recipe: the picture is stretched to a square (as the old ffmpeg `scale=N:N` did), EXIF orientation is
- * applied, transparency is composited onto black, colour is taken as sRGB (ICC profiles ignored; CMYK/YCCK JPEGs
+ * Output recipe: the picture is cropped to its centre square (a non-square picture is never stretched), EXIF
+ * orientation is applied, transparency is composited onto black, colour is taken as sRGB (ICC profiles ignored; CMYK/YCCK JPEGs
  * are converted by stb_image without colour management). Cover and thumb use exact area averaging; the backdrop
  * uses a triangle (bilinear) filter to 360x360 and then a Gaussian blur (sigma 19) approximated by three box
  * passes. */
@@ -713,6 +713,16 @@ static int decode(const cand_t *c, pic_t *out){
             px[i * 3 + 1] = (unsigned char)((px[i * 4 + 1] * a + 127) / 255);
             px[i * 3 + 2] = (unsigned char)((px[i * 4 + 2] * a + 127) / 255);
         }
+    }
+    /* a centre-cropped square: a non-square picture (a 16:9 video thumbnail, a portrait scan) is never stretched.
+     * Cropping the stored pixels is the same as cropping the displayed ones for every EXIF orientation (the centre
+     * square turns with the picture), so the orientation is still applied after the resample. In place: each row moves
+     * to an offset at or before its own. */
+    if(w != h){
+        int s = w < h ? w : h, ox = (w - s) / 2, oy = (h - s) / 2;
+        for(int y = 0; y < s; y++)
+            memmove(px + (size_t)y * s * 3, px + ((size_t)(y + oy) * w + ox) * 3, (size_t)s * 3);
+        w = h = s;
     }
     out->rgb = px; out->w = w; out->h = h; out->orient = exif_orientation(bytes, c->len);
     rc = ST_OK;

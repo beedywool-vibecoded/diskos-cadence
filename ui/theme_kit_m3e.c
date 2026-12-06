@@ -1464,7 +1464,6 @@ static void scale_exec(void *o, int32_t v){ lv_obj_set_style_transform_scale(o, 
 static void co_play_state(int playing);
 static void m3e_np_state(int playing, int have_track){
     playing = playing && have_track;
-    co_play_state(playing);
     if(playing == g_np_playing) return;
     int first = g_np_playing < 0;
     g_np_playing = playing;
@@ -1729,7 +1728,7 @@ static void m3e_accent_picker(void){
  * the Disc), so LVGL draws only that one opaque image. 15 frames a second; the speed eases to its target, so a pause
  * coasts to a stop and play winds back up. Static with Animations off. */
 #define CO_W        360
-#define CO_R        172                 /* the disc's radius: nearly full-bleed, the bezel keeps a sliver */
+#define CO_R        180                 /* the disc's radius: the whole glass, edge to edge (owner: no ring, no margin) */
 #define CO_FPS_MS   66
 #define CO_TURN_S   24                  /* one turn every 24 s while playing */
 static lv_obj_t *g_co_img, *g_co_fps;
@@ -1835,7 +1834,10 @@ static void co_tick(lv_timer_t *t){
         if(fabsf(g_co_speed - g_co_target) < 0.002f) g_co_speed = g_co_target;
     } else g_co_speed = 0;
     if(g_co_speed != 0){ g_co_angle = fmodf(g_co_angle + g_co_speed, 360.f); g_co_dirty = 1; }
-    if(!g_co_dirty) return;
+    if(!g_co_dirty){
+        if(g_co_speed == 0.f && g_co_target == 0.f){ lv_timer_pause(g_co_timer); fprintf(stderr, "m3e cover-only: still, frame timer paused\n"); }
+        return;                                                /* still: no frames */
+    }
     co_render(g_co_angle);
     if(++g_co_n >= 45){                                        /* every 3 s: the average frame cost */
         double rot = g_co_rot_ms / g_co_n, draw = g_co_draw_ms / g_co_n;
@@ -1890,7 +1892,17 @@ static void co_btn_cb(lv_event_t *e){ (void)e; co_open(); }
 static void co_play_state(int playing){
     g_co_target = playing ? 360.f * CO_FPS_MS / (CO_TURN_S * 1000.f) : 0.f;
 }
-static void co_source_changed(void){ g_co_dirty = 1; }
+static void co_source_changed(void){ g_co_dirty = 1; if(g_co_timer) lv_timer_resume(g_co_timer); }
+/* the one play state that drives the turning (main.c, every pass, from what the play key shows: local files, Cadence,
+ * Cast and AirPlay, headset and remote pauses alike): a pause coasts to a stop, then the frame timer is paused so a
+ * still cover costs nothing; play starts it again and winds up */
+static void m3e_play_state(int playing){
+    static int last = -1;
+    co_play_state(playing);
+    if(playing != last && co_up()) fprintf(stderr, "m3e cover-only: %s\n", playing ? "playing, turning" : "paused, coasting to a stop");
+    last = playing;
+    if(g_co_timer && co_up() && g_co_target != 0.f) lv_timer_resume(g_co_timer);
+}
 static int m3e_np_cover_hit(int x, int y){
     (void)x; (void)y;
     return co_up() && np_visible();
@@ -1921,6 +1933,7 @@ static void m3e_accent(lv_color_t accent){
         if(c == (lv_color_to_u32(accent) & 0xFFFFFFu)) lv_obj_set_style_text_color(g_npp.mode_icon, C(S()->primary), 0);
     }
     g_co_dirty = 1;
+    if(g_co_timer) lv_timer_resume(g_co_timer);
 }
 
 const theme_kit_t theme_kit_m3e = {
@@ -1930,5 +1943,5 @@ const theme_kit_t theme_kit_m3e = {
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
     .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1, .header_snap = 1,
     .title_placed = m3e_title_placed, .loader = m3e_loader,
-    .np_progress = m3e_np_progress, .pass_end = m3e_pass_end,
+    .np_progress = m3e_np_progress, .pass_end = m3e_pass_end, .play_state = m3e_play_state,
 };

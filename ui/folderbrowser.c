@@ -1,3 +1,5 @@
+#include "dispname.h"
+#include "cadence.h"
 #include "indic.h"
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
@@ -166,6 +168,12 @@ static void fb_scan_leased(const char *dir, fb_result_t *res){
                 else continue;                                /* not a folder or a regular file */
             }
             if(is_dir != (pass == 0)) continue;               /* pass 0 = dirs only, pass 1 = files only */
+            if(nm[0] == '.') continue;                        /* hidden: diskOS's cache, Cadence's index, system files */
+            if(is_dir){                                       /* Cadence's synced songs live in Apps > Cadence only */
+                char dp[FB_MAXPATH];
+                int pn = snprintf(dp, sizeof dp, "%s/%s", dir, nm);
+                if(pn > 0 && pn < (int)sizeof dp && cadence_scan_excluded(dp)) continue;
+            }
             int kind = FB_K_AUDIO;
             if(!is_dir && !fb_is_audio(nm)){                  /* files: audio we can play, indexed .iso images, .cue sheets */
                 if(fb_has_ext(nm, ".cue")) kind = FB_K_CUE;
@@ -337,7 +345,9 @@ static void fb_bind(row_slot_t *s, int fresh){
     lv_label_set_text(ic,en->is_dir?LV_SYMBOL_DIRECTORY:LV_SYMBOL_AUDIO);
     lv_obj_set_pos(ic,10,14); lv_obj_set_style_text_font(ic,TF(UI_16),0);
     lv_obj_set_style_text_color(ic,en->is_dir?TC(FOLDER_ICON):TC(TEXT_MUTED),0);
-    lv_label_set_text(nm,en->name); lv_label_set_long_mode(nm,LV_LABEL_LONG_DOT);
+    if(en->is_dir) lv_label_set_text(nm,en->name);
+    else { char shown[sizeof en->name]; dn_copy(shown,sizeof shown,en->name); lv_label_set_text(nm,shown); }   /* never an extension */
+    lv_label_set_long_mode(nm,LV_LABEL_LONG_DOT);
     lv_obj_set_pos(nm,40,14); lv_obj_set_size(nm,en->is_dir?194:216,20);
     lv_obj_set_style_text_font(nm,TF(USER_16),0); lv_obj_set_style_text_color(nm,TC(TEXT_PRIMARY),0);
     lv_label_set_text(ch,en->is_dir?LV_SYMBOL_RIGHT:"");

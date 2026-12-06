@@ -757,6 +757,9 @@ and asks: "This card has music from another Cadence account. Replace it / Keep i
 
 ### 7.7 Playlists on the Disc
 
+> Since 1.0.1 (owner's decision) the Disc no longer does steps 1 to 3: Cadence songs stay out of the Library, so
+> kept playlists are only the `.m3u8` files of step 4 and Cadence's own Playlists screen.
+
 diskOS playlists live in song.db (`PLAYLIST_INFO`, `CUSTOM_PLAYLIST`), keyed by path, and survive
 rescans (`ui/scanner.c` header). After the rescan, the Disc:
 
@@ -781,7 +784,7 @@ way. Mapping Cadence likes onto diskOS Favourites (`MY_LOVE`) both ways is a lat
 | Card | Mounted at `/tmp/sdcard` and not exported over USB Storage; not during a scan (`scanner_active()`) |
 | Battery | Charging (`aa1f` = 1), or battery >= 40% and the pass needs < 500 MB. Stop at 20%. `chargingOnly` makes charging mandatory. |
 | Triggers | Wi-Fi connect; the user opens Cadence > Sync; a `sync` event on the live stream (8.3); every 6 h while charging with Wi-Fi on |
-| Playback | Allowed while playing (throttled, 7.4). The rescan waits until playback is paused or the screen is off, because a full rescan rebuilds `SONG` (impact on the playing queue unverified). |
+| Playback | Allowed while playing (throttled, 7.4). No rescan after sync (since 1.0.1: synced songs are not in the Library). |
 | Screen off | Allowed while charging; otherwise the pass finishes the current file and stops (no wake locks on battery) |
 
 ---
@@ -1278,7 +1281,7 @@ Cadence likes <-> diskOS Favourites, Listen together on the Disc, progressive st
 | Item | Why it matters |
 |---|---|
 | `mq_player` playing an `http://` path in local mode | Would allow true streaming without a cache file |
-| Progressive play of a growing file (E1) | Faster stream start |
+| Progressive play of a growing file (E1) | Adopted in 1.0.1; confirm mq_player stops (not skips) at the end of a part, and the stall restart |
 | Opus stereo playback reliability on V2.57 | Passthrough of YouTube-downloaded songs |
 | Rescan time for a card with a few thousand files, and its effect on the playing queue | When sync may rescan |
 | MP3 vs AAC vs Opus decode CPU on the X2000 | Stream format choice |
@@ -1314,16 +1317,58 @@ for 429s, `coverMissing` when Show on Discord is on).
 - **429.** `too_many` holds every REST call, the sync pass and the live stream's reconnect for `Retry-After` (seconds
   or an HTTP date, worked out against the answer's `Date`; 30 s when absent, at most an hour). A manifest answered 429
   leaves the pass waiting and asks again after the hold. Audio downloads keep their own Retry-After.
-- **Streaming.** mq_player only plays files, so a streamed song is downloaded whole into
-  `/tmp/sdcard/.diskos/cadence/stream/` (`.part` with its ETag for resume, SHA-256 checked against `Repr-Digest`,
-  then renamed) and played from diskOS's reserved list slot in Single mode; the Cadence queue starts the next song
-  when one ends. The next song is fetched ahead and warmed with `songs/prepare`; 503 + `Retry-After` is waited out.
-  The cache keeps 300 MB or 10 % of the free space, oldest first. Two slow downloads in a row switch to the low
-  profile. A song on the card plays from the card.
+- **Streaming (progressive, since 1.0.1).** mq_player only plays files, and diskOS has no DAC path of its own
+  (`audio_decode`/`audio_feed` only send to AirPlay speakers), so the Disc plays the file while it is still being
+  written (experiment E1, adopted). The download goes into `/tmp/sdcard/.diskos/cadence/stream/` under a readable name,
+  `Title - Artist [8 hex of the key].<real ext>` (FAT-safe, cut at 100 bytes; `cad_stream_name`), never shown: the
+  title, artist, album and duration on Now Playing, Home, Up Next, toasts, state and Discord come from the catalog
+  (`ipc_set_track_override`, applied to every player frame for that path). The player starts once
+  `cad_stream_need()` bytes are held: 3 s of audio when the download is faster than 1.25x the bitrate, more when it is
+  slower, so the end of the part is never reached at the measured rate (first audio in about 0.5 s at 300 KB/s,
+  against about 31 s for the whole 9.6 MB file before). Byte ranges held are tracked (`cad_ranges`) and saved in
+  `stream/index.tsv` (`file key part prefix etag`), so a part resumes after a restart with `Range` + `If-Range`. A
+  seek beyond the held bytes waits (the Loading pill) while the download jumps there with a new `Range` request,
+  then seeks. A stall (the player stopped before the end, the held bytes at its position) shows the pill and starts
+  the song again where it stopped once 4 s more are held. Network errors: 4 quick tries for a song not started; a
+  part already playing waits about 40 s (8 tries, backoff to 8 s) for Wi-Fi to come back. The whole file is checked
+  against `Repr-Digest` at the end (one fresh download on a mismatch). The next song is fetched as soon as the current
+  one is complete and warmed with `songs/prepare`; 503 + `Retry-After` is waited out. The cache keeps 300 MB or 10 %
+  of the free space, oldest first, never the current, next or downloading file. Two slow downloads in a row switch
+  to the low profile. A song on the card plays from the card. The log says `play i/n after X ms (part|whole file)`,
+  `first audio X ms after the tap`, `stall at …`, `seek to … asking for it`, `stream ready: … (N bytes in M ms)`.
+- **The end of a song.** In Single mode V2.57's player may report position 0 once it stops, so the last position is
+  not enough. `cad_end_check` (tested in `cadence_test`) takes the highest position reached, the position now, idle
+  time, play time and whether the user paused: `position at the end`, `stopped after the end` (back to 0 after
+  reaching the last 8 s), `track gone`, `time played` (no position frames at all). `cadence_tick` runs every 250 ms
+  from the main loop's timers, screen on or off. Each end logs `queue: song i of n ended (<signal>)`; the next song is
+  usually already whole, so it starts in under 100 ms.
 - **Covers on Now Playing.** A Cadence song (streamed, or synced without a picture of its own) gets its catalog cover
-  from `GET art/:ref?s=360`, kept under `.diskos/cadence/art/<sha1 of the ref>.jpg`; the art worker (`ui.c`) uses it
-  after the file's own picture, so the cover, the thumbnail and Material's backdrop come from it. It is not tied to
-  Online Album Art.
+  from `GET art/:ref?s=360`, kept under `.diskos/cadence/art/<sha1 of the ref>.jpg`; the art worker (`ui.c`) tries it
+  first, and reads the file's own picture only once the file is whole (never a growing part), so the cover, the
+  thumbnail and Material's backdrop come from it. Cadence scales covers keeping their shape (a 16:9 video thumbnail
+  stays 16:9): `diskos_artdec` centre-crops every picture to a square before resampling (EXIF orientation after;
+  a centre crop does not depend on it), once, into the art cache. Checked with wide, tall, tiny, huge, PNG and
+  progressive JPEG covers (`tools/cadence_mock.py`'s "Video Uploads"). It is not tied to Online Album Art.
+- **Cadence songs are not in the Library.** Synced and streamed songs belong to Cadence's screens only: the scanner
+  leaves out `Cadence/` (any folder holding `.cadence/`, and every folder the Disc synced into, listed in
+  `/usr/data/cadence/scan_exclude.txt`) and `.diskos/`, and removes their rows (and any playlist or sheet file row:
+  `.m3u .m3u8 .pls .cue`) on the next scan. Sync never asks for a rescan and no longer makes diskOS playlists from
+  `.m3u8` files (the ones it made before are deleted once). A check 15 s after start counts such rows and runs one
+  cleaning scan when playback is paused or the screen is off (`library: N row(s) are not the Library's`, then
+  `scanner: removed N row(s) …`). Favourites and playlists of the user's own songs are kept (the scan keeps rows by
+  path). This was the cause of "every song twice": the rescan after each sync indexed `Cadence/` copies. Synced files
+  still play by path from Cadence's screens.
+- **Names without extensions.** `ui/dispname.c` strips known audio and playlist extensions (mp3 flac wav ogg opus
+  m4a aac alac ape dsf dff wma aiff m3u m3u8 pls cue and a few more, any case) wherever a title falls back to a file
+  name: the database's titles, the player's frames, the folder browser, Up Next, the catalog. Sorting and file-type
+  icons still use the real name. A tap on a playlist file, a missing or empty file answers "Can't play this file."
+  (`ui: refused to play …`) instead of sending it to the player.
+- **Cover only.** Full-bleed (the 360 px circle, no ring or margin; 360x360x4 = 518 KB buffer, about 0.6 ms to
+  rotate and 0.5 ms to redraw a frame in the preview). It turns from one play state, the one the play key shows
+  (local, Cadence, Cast/AirPlay, headset, remote), coasts to a stop on pause and then pauses its frame timer.
+- **Link to an old Cadence.** A 404 on `link/start` is checked: an old `/api/disc/v1` or a web page titled Cadence
+  says "Cadence on this server needs updating."; anything else "No server at this address."
+
 - **Next and previous.** In Single mode the stock player's next/previous have nowhere to go. While the Cadence queue
   plays, the Disc's volume keys set to "track" (Settings, Controls: press, double press or long press; read from the
   x2000_key events on V2.57) and Bluetooth headphones' next/previous (BlueZ calls the player's MPRIS `Next` /
@@ -1332,7 +1377,7 @@ for 429s, `coverMissing` when Show on Discord is on).
   `Cadence/.cadence/manifest.etag`, so a reboot does not diff the whole manifest again), mode `off` never diffed, a
   card from another account untouched until **Use this card**, removals only when the size matches the index and the
   manifest ended, downloads through `incoming/*.part` + rename (safe on power loss), journaled `index.tsv`, covers,
-  kept playlists as `.m3u8` and as diskOS playlists after the rescan, a report at the end. `sync.folder` (1 to 3
+  kept playlists as `.m3u8` (for a computer; not imported as diskOS playlists since 1.0.1, and no rescan), a report at the end. `sync.folder` (1 to 3
   parts) is followed: manifest paths must be under it; files already synced under an earlier folder are moved by the
   next pass. The index stays in `Cadence/.cadence/`.
 - **Plays.** `/usr/data/cadence/plays.jsonl` (append + fsync, 5000 kept), sent once a play counts and at its end,
@@ -1355,6 +1400,12 @@ description, library, browse, stream and play to the next song, sync into the sa
 `sync.folder` set to `Music/Cadence` and back), remote `playSong` and `volume` (clamped to 90) with acks, state
 reports in the Devices dialog, plays in the history with the Disc's name and icon. Screenshots: `docs/assets/cadence/`
 (Material, and Halo for a plain theme).
+
+1.0.1 was checked in the preview against the mock (`--kbps 320 --rate 300` for a throttled server, `--secs 12`
+for a three-song queue played to its end with the screen off) and against the real Cadence (main, from its test
+helpers): see the screenshots `stream-*.png`, `no-extensions*.png`, `cant-play-file.png`, `cover-only-full-bleed.png`,
+`link-needs-updating.png`, `real-server-queue.png`. The preview's fake player does not starve on a part, so the stall
+path is proven by its logic and the Wi-Fi drop test (download resumed by `Range` after 12 s off) only.
 
 Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader

@@ -105,12 +105,65 @@ static int download(const char *path, const char *part, const char *expect_sha_h
 static char *g_cmds[CMD_SLOTS]; static int g_cmd_head, g_cmd_n;
 static char g_toasts[4][160]; static int g_toast_n;
 
+/* the folders synced songs go to (now and before), left out of the Library's scan (owner decision): Cadence's songs
+ * are browsed in Apps > Cadence only. Kept in CADENCE_DATA_DIR so a scan before the first hello still knows them. */
+#define SCAN_EXCLUDE CADENCE_DATA_DIR "/scan_exclude.txt"
+static int mkdirs(const char *path, int last_too);
+static int write_file_atomic(const char *path, const char *data, size_t n, int mode);
+static char g_excl[8][96]; static int g_nexcl, g_excl_loaded;
+static void excl_load_locked(void){
+    if(g_excl_loaded) return;
+    g_excl_loaded = 1;
+    FILE *f = fopen(SCAN_EXCLUDE, "r");
+    char line[128];
+    while(f && g_nexcl < 8 && fgets(line, sizeof line, f)){
+        line[strcspn(line, "\r\n")] = 0;
+        if(line[0] && !strstr(line, "..") && line[0] != '/') snprintf(g_excl[g_nexcl++], sizeof g_excl[0], "%s", line);
+    }
+    if(f) fclose(f);
+}
+static void excl_note_locked(const char *folder){
+    excl_load_locked();
+    if(!folder || !folder[0] || strstr(folder, "..") || folder[0] == '/') return;
+    for(int i = 0; i < g_nexcl; i++) if(!strcmp(g_excl[i], folder)) return;
+    if(g_nexcl == 8){ memmove(g_excl[0], g_excl[1], sizeof g_excl[0] * 7); g_nexcl = 7; }
+    snprintf(g_excl[g_nexcl++], sizeof g_excl[0], "%s", folder);
+    char b[8 * 100]; size_t o = 0;
+    for(int i = 0; i < g_nexcl; i++) o += (size_t)snprintf(b + o, sizeof b - o, "%s\n", g_excl[i]);
+    mkdirs(CADENCE_DATA_DIR, 1);
+    write_file_atomic(SCAN_EXCLUDE, b, o, 0644);
+}
+/* scanner.c (its thread): 1 = this directory holds Cadence's synced songs, not the person's own */
+int cadence_scan_excluded(const char *abs_dir){
+    size_t rl = strlen(CADENCE_SD_ROOT);
+    if(strncmp(abs_dir, CADENCE_SD_ROOT "/", rl + 1)) return 0;
+    const char *rel = abs_dir + rl + 1;
+    struct stat st;
+    if(!strcmp(rel, "Cadence") && stat(CADENCE_MUSIC_DIR "/.cadence", &st) == 0) return 1;   /* the index's home */
+    pthread_mutex_lock(&g_mu);
+    excl_load_locked();
+    int r = 0;
+    for(int i = 0; i < g_nexcl && !r; i++) if(!strcasecmp(g_excl[i], rel)) r = 1;   /* FAT names: any case */
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+int cadence_scan_exclusion_dirs(char (*out)[CAD_PATH_MAX], int cap){
+    int n = 0;
+    struct stat st;
+    if(n < cap && stat(CADENCE_MUSIC_DIR "/.cadence", &st) == 0) snprintf(out[n++], CAD_PATH_MAX, "%s", CADENCE_MUSIC_DIR);
+    pthread_mutex_lock(&g_mu);
+    excl_load_locked();
+    for(int i = 0; i < g_nexcl && n < cap; i++) if(strcasecmp(g_excl[i], "Cadence")) snprintf(out[n++], CAD_PATH_MAX, "%s/%s", CADENCE_SD_ROOT, g_excl[i]);
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
 /* the card index, in memory (guarded) */
 static cad_index g_ix;
 static int g_ix_loaded;
 
 /* stream cache */
-typedef struct { char key[CAD_KEY_MAX], file[96]; } smap_t;
+typedef struct { char key[CAD_KEY_MAX], file[160], etag[128]; int part; int64_t prefix; } smap_t;   /* part: still being fetched */
 static smap_t *g_smap; static int g_smap_n, g_smap_cap;
 static char g_want_now[CAD_KEY_MAX], g_want_next[CAD_KEY_MAX];
 static char g_fail_key[CAD_KEY_MAX], g_fail_code[32];
@@ -354,7 +407,17 @@ static void do_link_start(void){
     int st = call("POST", "/api/device/v1/link/start", body, buf, sizeof buf, &resp, 0);
     if(st < 0){ link_failed(net_text(st)); return; }
     cad_link_start ls;
-    if(st == 404){ link_failed("No Cadence server at this address."); return; }
+    if(st == 404){
+        /* a Cadence from before linked devices still answers its own pages (and the Disc's first protocol): say what
+         * to do about it, and keep "no server" for an address that is not a Cadence at all */
+        char b2[2048]; cad_resp r2;
+        int old_api = call("POST", "/api/disc/v1/link/start", "{}", b2, sizeof b2, &r2, 0);
+        int web = old_api == 404 || old_api < 0 ? call("GET", "/", NULL, b2, sizeof b2, &r2, 0) : 0;
+        int cadence = (old_api > 0 && old_api != 404) || (web == 200 && strcasestr(b2, "<title>Cadence</title>"));
+        LOG("link: no linked-devices API (old API %d, web %d)%s", old_api, web, cadence ? ": a Cadence that needs updating" : "");
+        link_failed(cadence ? "Cadence on this server needs updating." : "No server at this address.");
+        return;
+    }
     if(st != 200 || !cad_parse_link_start(buf, strlen(buf), &ls)){
         char code[48], detail[160]; cad_parse_error(buf, strlen(buf), code, sizeof code, detail, sizeof detail);
         link_failed(detail[0] ? detail : st == 429 ? "Too many tries, wait a moment." : "Cadence refused the link.");
@@ -435,6 +498,7 @@ static void do_hello(void){
     pthread_mutex_lock(&g_mu);
     if(post) g_cfg.caps_sent = CAD_CAPS_REV;
     snprintf(g_folder, sizeof g_folder, "%s", h.sync_folder);
+    excl_note_locked(g_folder);
     g_st.online = 1;
     if(h.device_id) g_cfg.device_id = h.device_id;
     if(h.device_name[0]) snprintf(g_cfg.device_name, sizeof g_cfg.device_name, "%s", h.device_name);
@@ -769,6 +833,16 @@ int cadence_cover_for_path(const char *track, char *out, size_t cap){
     wake();
     return 0;
 }
+/* any thread: 1 = this Cadence file is whole (synced, or a finished stream download), not a part still growing */
+int cadence_file_whole(const char *path){
+    size_t sl = strlen(CADENCE_STREAM_DIR);
+    if(strncmp(path, CADENCE_STREAM_DIR "/", sl + 1)) return 1;
+    pthread_mutex_lock(&g_mu);
+    int whole = 0;
+    for(int i = 0; i < g_smap_n; i++) if(!strcmp(g_smap[i].file, path + sl + 1)){ whole = !g_smap[i].part; break; }
+    pthread_mutex_unlock(&g_mu);
+    return whole;
+}
 int cadence_cover_take_ready(char *track, size_t cap){
     pthread_mutex_lock(&g_mu);
     int r = g_art_ready[0] != 0;
@@ -995,10 +1069,6 @@ int cadence_synced_path(const char *key, char *out, size_t cap){
     pthread_mutex_unlock(&g_mu);
     return out[0] && file_size(out) >= 0;
 }
-static const char *stream_file_for(const char *key){
-    for(int i = 0; i < g_smap_n; i++) if(!strcmp(g_smap[i].key, key)) return g_smap[i].file;
-    return NULL;
-}
 int cadence_key_for_path(const char *path, char *key, size_t cap){
     key[0] = 0;
     size_t rl = strlen(CADENCE_SD_ROOT);
@@ -1125,36 +1195,99 @@ static int download(const char *path, const char *part, const char *expect_sha_h
     return DL_OK;
 }
 
-/* ================================================================ stream cache (dl worker) */
+/* ================================================================ stream cache (dl worker)
+ * Progressive: a streamed song is written straight into its final file (a readable name, its real extension) as the
+ * bytes arrive, so the player can start once a few seconds are on the card (cadence_play.c decides when, with
+ * cad_stream_need) and the file is kept whole for the next play. A seek beyond what is here asks the rest from that
+ * byte (Range), then fills the hole. Complete files are listed in stream/index.tsv; a part keeps its ETag and the
+ * length held from the start, so a restart resumes it. */
+typedef struct {
+    char key[CAD_KEY_MAX], title[CAD_TXT], artist[CAD_TXT];
+} sname_t;
+static sname_t g_names[2];                  /* guarded: the now / next songs' tags, for the file name */
+typedef struct {
+    char key[CAD_KEY_MAX], file[160], etag[128], digest[128], profile[16];
+    int complete, failed_digest;
+    int64_t total;
+    cad_ranges have;
+    double rate;                            /* bytes a second, this download */
+    int64_t want;                           /* the byte the player needs next (a seek), -1 none */
+} sactive_t;
+static sactive_t g_sa;                      /* guarded: the download in progress */
+static int smap_find(const char *key){ for(int i = 0; i < g_smap_n; i++) if(!strcmp(g_smap[i].key, key)) return i; return -1; }
+static int smap_put_locked(const char *key, const char *file, int part, int64_t prefix, const char *etag){
+    int i = smap_find(key);
+    if(i < 0){
+        if(g_smap_n == g_smap_cap){ int nc = g_smap_cap ? g_smap_cap * 2 : 32; smap_t *m = realloc(g_smap, sizeof *m * (size_t)nc); if(!m) return -1; g_smap = m; g_smap_cap = nc; }
+        i = g_smap_n++;
+    }
+    smap_t *e = &g_smap[i];
+    snprintf(e->key, sizeof e->key, "%s", key); snprintf(e->file, sizeof e->file, "%s", file);
+    e->part = part; e->prefix = prefix; snprintf(e->etag, sizeof e->etag, "%s", etag ? etag : "");
+    return i;
+}
 static void smap_load(void){
     FILE *f = fopen(CADENCE_STREAM_DIR "/index.tsv", "r");
     if(!f) return;
-    char line[600];
+    char line[1200];
     while(fgets(line, sizeof line, f)){
-        char *t = strchr(line, '\t'); if(!t) continue;
-        *t = 0; line[strcspn(t + 1, "\r\n") + (t + 1 - line)] = 0;
-        char path[CAD_PATH_MAX]; snprintf(path, sizeof path, "%s/%s", CADENCE_STREAM_DIR, line);
-        if(file_size(path) < 0 || strchr(line, '/')) continue;
-        if(g_smap_n == g_smap_cap){ int nc = g_smap_cap ? g_smap_cap * 2 : 32; smap_t *m = realloc(g_smap, sizeof *m * (size_t)nc); if(!m) break; g_smap = m; g_smap_cap = nc; }
-        snprintf(g_smap[g_smap_n].file, sizeof g_smap[0].file, "%s", line);
-        snprintf(g_smap[g_smap_n].key, sizeof g_smap[0].key, "%s", t + 1);
-        g_smap_n++;
+        line[strcspn(line, "\r\n")] = 0;
+        char *fld[5] = {0}; int k = 0; char *p = line;
+        while(k < 5){ fld[k++] = p; p = strchr(p, '\t'); if(!p) break; *p++ = 0; }
+        if(k < 2 || !fld[0][0] || strchr(fld[0], '/')) continue;
+        char path[CAD_PATH_MAX]; snprintf(path, sizeof path, "%s/%s", CADENCE_STREAM_DIR, fld[0]);
+        int64_t sz = file_size(path);
+        int part = k >= 3 && !strcmp(fld[2], "part");
+        int64_t prefix = k >= 4 ? atoll(fld[3]) : 0;
+        if(sz < 0 || (!part && sz == 0)) continue;
+        if(part && prefix > sz) prefix = sz;
+        smap_put_locked(fld[1], fld[0], part, prefix, k >= 5 ? fld[4] : "");
     }
     fclose(f);
 }
 static void smap_save_locked(void){
-    char *b = malloc((size_t)g_smap_n * (CAD_KEY_MAX + 100) + 1); if(!b) return;
+    char *b = malloc((size_t)g_smap_n * (CAD_KEY_MAX + 360) + 1); if(!b) return;
     size_t o = 0;
-    for(int i = 0; i < g_smap_n; i++) o += (size_t)sprintf(b + o, "%s\t%s\n", g_smap[i].file, g_smap[i].key);
+    for(int i = 0; i < g_smap_n; i++){
+        const smap_t *e = &g_smap[i];
+        if(e->part) o += (size_t)sprintf(b + o, "%s\t%s\tpart\t%lld\t%s\n", e->file, e->key, (long long)e->prefix, e->etag);
+        else o += (size_t)sprintf(b + o, "%s\t%s\n", e->file, e->key);
+    }
     if(sd_write_begin()){ write_file_atomic(CADENCE_STREAM_DIR "/index.tsv", b, o, 0644); sd_write_end(); }
     free(b);
 }
+static int complete_locked(const char *key){ int i = smap_find(key); return i >= 0 && !g_smap[i].part; }
 int cadence_stream_ready(const char *key, char *path, size_t cap){
     pthread_mutex_lock(&g_mu);
-    const char *f = stream_file_for(key);
-    if(f) snprintf(path, cap, "%s/%s", CADENCE_STREAM_DIR, f);
+    int i = smap_find(key), ok = i >= 0 && !g_smap[i].part;
+    if(ok) snprintf(path, cap, "%s/%s", CADENCE_STREAM_DIR, g_smap[i].file);
     pthread_mutex_unlock(&g_mu);
-    return f && file_size(path) > 0;
+    return ok && file_size(path) > 0;
+}
+int cadence_stream_status(const char *key, cadence_stream_st *o){
+    memset(o, 0, sizeof *o);
+    pthread_mutex_lock(&g_mu);
+    int i = smap_find(key);
+    if(i >= 0){
+        snprintf(o->path, sizeof o->path, "%s/%s", CADENCE_STREAM_DIR, g_smap[i].file);
+        o->complete = !g_smap[i].part;
+        o->have_from0 = g_smap[i].prefix;
+    }
+    if(g_sa.key[0] && !strcmp(g_sa.key, key) && g_sa.file[0]){
+        snprintf(o->path, sizeof o->path, "%s/%s", CADENCE_STREAM_DIR, g_sa.file);
+        o->active = 1; o->complete = g_sa.complete; o->total = g_sa.total; o->have = g_sa.have; o->rate = g_sa.rate;
+        o->have_from0 = cad_ranges_end_from(&g_sa.have, 0);
+    }
+    if(o->complete && !o->total) o->total = file_size(o->path);
+    int r = o->path[0] != 0;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+void cadence_stream_seek(const char *key, int64_t byte){
+    pthread_mutex_lock(&g_mu);
+    if(g_sa.key[0] && !strcmp(g_sa.key, key)) g_sa.want = byte;
+    pthread_mutex_unlock(&g_mu);
+    wake();
 }
 int cadence_stream_failed(const char *key, char *code, size_t cap){
     pthread_mutex_lock(&g_mu);
@@ -1163,11 +1296,18 @@ int cadence_stream_failed(const char *key, char *code, size_t cap){
     pthread_mutex_unlock(&g_mu);
     return f;
 }
-void cadence_stream_want(const char *now_key, const char *next_key){
+void cadence_stream_want(const char *now_key, const char *now_title, const char *now_artist,
+                         const char *next_key, const char *next_title, const char *next_artist){
     pthread_mutex_lock(&g_mu);
     int changed = strcmp(g_want_now, now_key ? now_key : "") || strcmp(g_want_next, next_key ? next_key : "");
     snprintf(g_want_now, sizeof g_want_now, "%s", now_key ? now_key : "");
     snprintf(g_want_next, sizeof g_want_next, "%s", next_key ? next_key : "");
+    snprintf(g_names[0].key, sizeof g_names[0].key, "%s", now_key ? now_key : "");
+    snprintf(g_names[0].title, sizeof g_names[0].title, "%s", now_title ? now_title : "");
+    snprintf(g_names[0].artist, sizeof g_names[0].artist, "%s", now_artist ? now_artist : "");
+    snprintf(g_names[1].key, sizeof g_names[1].key, "%s", next_key ? next_key : "");
+    snprintf(g_names[1].title, sizeof g_names[1].title, "%s", next_title ? next_title : "");
+    snprintf(g_names[1].artist, sizeof g_names[1].artist, "%s", next_artist ? next_artist : "");
     if(changed && now_key && !strcmp(g_fail_key, now_key) && cad_mono_ms() - g_fail_at > 3000) g_fail_key[0] = 0;   /* a new try */
     pthread_mutex_unlock(&g_mu);
     if(changed) wake();
@@ -1181,16 +1321,7 @@ static int dl_cancel(void *ctx){
     pthread_mutex_unlock(&g_mu);
     return !keep || !atomic_load(&g_wifi) || !cadence_linked();
 }
-static int dl_progress(int64_t done, int64_t total){
-    pthread_mutex_lock(&g_mu);
-    int pct = total > 0 ? (int)(done * 100 / total) : 0;
-    int changed = pct != g_st.stream_pct;
-    g_st.stream_pct = pct;
-    pthread_mutex_unlock(&g_mu);
-    if(changed) ui_notify(UI_WAKE_CADENCE);
-    return 0;
-}
-typedef struct { char name[96]; time_t t; int64_t sz; } sent_t;
+typedef struct { char name[192]; time_t t; int64_t sz; } sent_t;
 static int sent_cmp(const void *a, const void *b){ time_t x = ((const sent_t *)a)->t, y = ((const sent_t *)b)->t; return (x > y) - (x < y); }
 /* keep the stream cache under its cap (and 10 % of the free space), oldest first, never the current or next song */
 static void stream_prune(void){
@@ -1199,7 +1330,7 @@ static void stream_prune(void){
     sent_t *v = NULL; int n = 0, cap = 0; int64_t total = 0;
     struct dirent *e;
     while((e = readdir(d))){
-        if(e->d_name[0] == '.' || !strcmp(e->d_name, "index.tsv") || strstr(e->d_name, ".part")) continue;
+        if(e->d_name[0] == '.' || !strcmp(e->d_name, "index.tsv") || strlen(e->d_name) >= sizeof v->name) continue;
         char p[CAD_PATH_MAX]; snprintf(p, sizeof p, "%s/%s", CADENCE_STREAM_DIR, e->d_name);
         struct stat st; if(stat(p, &st)) continue;
         if(n == cap){ int nc = cap ? cap * 2 : 32; sent_t *m = realloc(v, sizeof *m * (size_t)nc); if(!m) break; v = m; cap = nc; }
@@ -1210,10 +1341,12 @@ static void stream_prune(void){
     if(fr >= 0 && (fr + total) / 10 < limit) limit = (fr + total) / 10;
     qsort(v, (size_t)n, sizeof *v, sent_cmp);
     pthread_mutex_lock(&g_mu);
-    const char *keep1 = stream_file_for(g_want_now), *keep2 = stream_file_for(g_want_next);
+    int k1 = smap_find(g_want_now), k2 = smap_find(g_want_next);
+    const char *keep1 = k1 >= 0 ? g_smap[k1].file : NULL, *keep2 = k2 >= 0 ? g_smap[k2].file : NULL;
+    const char *keep3 = g_sa.file[0] ? g_sa.file : NULL;
     int dropped = 0;
     for(int i = 0; i < n && total > limit; i++){
-        if((keep1 && !strcmp(keep1, v[i].name)) || (keep2 && !strcmp(keep2, v[i].name))) continue;
+        if((keep1 && !strcmp(keep1, v[i].name)) || (keep2 && !strcmp(keep2, v[i].name)) || (keep3 && !strcmp(keep3, v[i].name))) continue;
         char p[CAD_PATH_MAX]; snprintf(p, sizeof p, "%s/%s", CADENCE_STREAM_DIR, v[i].name);
         if(sd_write_begin()){ if(unlink(p) == 0){ total -= v[i].sz; dropped++; } sd_write_end(); }
         for(int j = 0; j < g_smap_n; j++) if(!strcmp(g_smap[j].file, v[i].name)){ g_smap[j] = g_smap[--g_smap_n]; break; }
@@ -1225,20 +1358,222 @@ static void stream_prune(void){
 static const char *ext_for(const char *ctype){
     if(strcasestr(ctype, "flac")) return "flac";
     if(strcasestr(ctype, "mp4") || strcasestr(ctype, "m4a") || strcasestr(ctype, "aac")) return "m4a";
-    if(strcasestr(ctype, "ogg") || strcasestr(ctype, "opus")) return "ogg";
+    if(strcasestr(ctype, "opus")) return "opus";
+    if(strcasestr(ctype, "ogg")) return "ogg";
     if(strcasestr(ctype, "wav")) return "wav";
     return "mp3";
+}
+/* one ranged GET of the active song into its file */
+typedef struct {
+    int fd; int64_t at, stop_at, t0, bytes, last_note; int reset, boundary, reseek, fail;
+    char tag[12], hex[41];
+} sget_t;
+static int sget_head(void *ctx, const cad_resp *r){
+    sget_t *g = ctx;
+    if(r->status != 200 && r->status != 206) return -1;
+    pthread_mutex_lock(&g_mu);
+    if(r->status == 200 && g->at > 0){              /* the file changed on the server (If-Range): from the start */
+        memset(&g_sa.have, 0, sizeof g_sa.have); g->at = 0; g->reset = 1;
+    }
+    if(r->status == 206 && r->range_start != g->at){ pthread_mutex_unlock(&g_mu); return -1; }
+    int64_t total = r->status == 206 && r->range_total > 0 ? r->range_total : r->has_length ? r->content_length : -1;
+    if(total > 0) g_sa.total = total;
+    if(r->etag[0]) snprintf(g_sa.etag, sizeof g_sa.etag, "%s", r->etag);
+    if(r->repr_digest[0]) snprintf(g_sa.digest, sizeof g_sa.digest, "%s", r->repr_digest);
+    if(!g_sa.file[0]){                               /* the name, now that the type is known */
+        const char *t = "", *a = "";
+        for(int k = 0; k < 2; k++) if(!strcmp(g_names[k].key, g_sa.key)){ t = g_names[k].title; a = g_names[k].artist; }
+        cad_stream_name(t, a, g->tag, ext_for(r->content_type), g_sa.file, sizeof g_sa.file);
+        int k = smap_find(g_sa.key);
+        if(k < 0 || g_smap[k].part) smap_put_locked(g_sa.key, g_sa.file, 1, 0, g_sa.etag);   /* findable at once (covers, plays) */
+    }
+    char path[CAD_PATH_MAX]; snprintf(path, sizeof path, "%s/%s", CADENCE_STREAM_DIR, g_sa.file);
+    pthread_mutex_unlock(&g_mu);
+    if(!sd_write_begin()){ g->fail = 1; return -1; }
+    g->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if(g->fd >= 0 && g->reset && ftruncate(g->fd, 0)){ close(g->fd); g->fd = -1; }
+    sd_write_end();
+    if(g->fd < 0){ g->fail = 1; return -1; }
+    return 0;
+}
+static int sget_sink(void *ctx, const char *p, size_t n){
+    sget_t *g = ctx;
+    if(g->stop_at > 0 && g->at + (int64_t)n > g->stop_at) n = (size_t)(g->stop_at - g->at);   /* up to the next held run */
+    if(n){
+        if(!sd_write_begin()){ g->fail = 1; return -1; }
+        ssize_t w = pwrite(g->fd, p, n, g->at);
+        sd_write_end();
+        if(w != (ssize_t)n){ g->fail = errno == ENOSPC ? 2 : 1; return -1; }
+    }
+    int64_t a = g->at; g->at += (int64_t)n; g->bytes += (int64_t)n;
+    int64_t el = cad_mono_ms() - g->t0;
+    pthread_mutex_lock(&g_mu);
+    cad_ranges_add(&g_sa.have, a, g->at);
+    if(el > 400) g_sa.rate = (double)g->bytes * 1000.0 / (double)el;
+    int pct = g_sa.total > 0 ? (int)(cad_ranges_end_from(&g_sa.have, 0) * 100 / g_sa.total) : 0;
+    g_st.stream_pct = pct;
+    /* the player asked for a part far from here (a seek): stop and fetch that first */
+    int64_t want = g_sa.want;
+    if(want >= 0){
+        if(cad_ranges_end_from(&g_sa.have, want) != want || (want >= g->at && want < g->at + (int64_t)(g_sa.rate * 3 + 65536))) g_sa.want = -1;
+        else g->reseek = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    if(g->at - g->last_note >= 32768){ g->last_note = g->at; ui_notify(UI_WAKE_CADENCE); }
+    if(g->stop_at > 0 && g->at >= g->stop_at){ g->boundary = 1; return -1; }
+    return g->reseek ? -1 : 0;
+}
+/* the whole file's SHA-256 against Repr-Digest, one read: 1 ok or no digest, 0 mismatch, -1 read error */
+static int stream_digest_ok(const char *path, const char *digest){
+    unsigned char want[32], got[32];
+    if(!cad_repr_digest_sha256(digest, want)) return 1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if(fd < 0) return -1;
+    mbedtls_sha256_context c; mbedtls_sha256_init(&c); mbedtls_sha256_starts(&c, 0);
+    char *b = malloc(65536); ssize_t k; int bad = !b;
+    while(b && (k = read(fd, b, 65536)) > 0) mbedtls_sha256_update(&c, (unsigned char *)b, (size_t)k);
+    if(b && k < 0) bad = 1;
+    free(b); close(fd);
+    mbedtls_sha256_finish(&c, got); mbedtls_sha256_free(&c);
+    return bad ? -1 : !memcmp(got, want, 32);
+}
+static void stream_fail(const char *key, const char *code){
+    pthread_mutex_lock(&g_mu);
+    snprintf(g_fail_key, sizeof g_fail_key, "%s", key); snprintf(g_fail_code, sizeof g_fail_code, "%s", code); g_fail_at = cad_mono_ms();
+    pthread_mutex_unlock(&g_mu);
+    LOG("stream failed: %s (%s)", key, code);
+}
+/* fetch one song until it is whole, the person moved on, or it failed */
+static void stream_song(const char *key){
+    char hex[41], hk[CAD_KEY_MAX + 16], enc[CAD_KEY_MAX * 3], path[CAD_KEY_MAX * 3 + 64];
+    const char *profile = g_slow >= 2 ? "stream-low" : "stream";   /* Q11: two slow downloads drop to 192 kbps */
+    snprintf(hk, sizeof hk, "%s%s", key, profile); sha1_hex(hk, hex);
+    cad_urlenc(key, enc, sizeof enc);
+    snprintf(path, sizeof path, "/api/device/v1/songs/%s/audio?profile=%s", enc, profile);
+    if(!card_ready() || !sd_write_begin()){ sleep(2); return; }
+    mkdirs(CADENCE_STREAM_DIR, 1);
+    sd_write_end();
+    pthread_mutex_lock(&g_mu);
+    memset(&g_sa, 0, sizeof g_sa);
+    snprintf(g_sa.key, sizeof g_sa.key, "%s", key); snprintf(g_sa.profile, sizeof g_sa.profile, "%s", profile);
+    g_sa.want = -1;
+    int i = smap_find(key);
+    if(i >= 0 && g_smap[i].part){                    /* a part from before: resume what it holds from the start */
+        snprintf(g_sa.file, sizeof g_sa.file, "%s", g_smap[i].file); snprintf(g_sa.etag, sizeof g_sa.etag, "%s", g_smap[i].etag);
+        if(g_smap[i].prefix > 0 && g_sa.etag[0]) cad_ranges_add(&g_sa.have, 0, g_smap[i].prefix);
+    }
+    snprintf(g_st.stream_key, sizeof g_st.stream_key, "%s", key); g_st.stream_pct = 0;
+    pthread_mutex_unlock(&g_mu);
+    int64_t t_start = cad_mono_ms(), got_bytes = 0;
+    int tries = 0, digest_retry = 0;
+    for(;;){
+        if(dl_cancel(NULL)) break;
+        int64_t from = 0, to = -1;
+        pthread_mutex_lock(&g_mu);
+        int64_t at = g_sa.want >= 0 ? g_sa.want : 0;
+        int gap = g_sa.total > 0 || g_sa.have.n == 0 ? cad_ranges_gap(&g_sa.have, at, g_sa.total, &from, &to) : 1;
+        if(g_sa.total <= 0 && g_sa.have.n){ from = cad_ranges_end_from(&g_sa.have, 0); to = -1; }
+        if(g_sa.want >= 0 && cad_ranges_end_from(&g_sa.have, g_sa.want) == g_sa.want){
+            /* a seek target in the middle of a gap: start a little before it (the decoder needs a frame start) */
+            from = g_sa.want > 16384 ? g_sa.want - 16384 : 0;   /* held bytes written again are the same bytes */
+        }
+        g_sa.want = -1;
+        char etag[128]; snprintf(etag, sizeof etag, "%s", g_sa.etag);
+        int have_any = g_sa.have.n > 0;
+        pthread_mutex_unlock(&g_mu);
+        if(!gap){                                    /* everything is here */
+            char full[CAD_PATH_MAX]; pthread_mutex_lock(&g_mu); snprintf(full, sizeof full, "%s/%s", CADENCE_STREAM_DIR, g_sa.file);
+            char digest[128]; snprintf(digest, sizeof digest, "%s", g_sa.digest); pthread_mutex_unlock(&g_mu);
+            int ok = stream_digest_ok(full, digest);
+            if(ok == 0){
+                LOG("stream digest mismatch: %s", key);
+                if(sd_write_begin()){ unlink(full); sd_write_end(); }
+                pthread_mutex_lock(&g_mu); int k = smap_find(key); if(k >= 0){ g_smap[k] = g_smap[--g_smap_n]; smap_save_locked(); }
+                memset(&g_sa.have, 0, sizeof g_sa.have); g_sa.file[0] = 0; g_sa.etag[0] = 0; pthread_mutex_unlock(&g_mu);
+                if(digest_retry++ == 0) continue;     /* one fresh try, then the error */
+                stream_fail(key, "digest"); return;
+            }
+            pthread_mutex_lock(&g_mu);
+            g_sa.complete = 1;
+            smap_put_locked(key, g_sa.file, 0, g_sa.total, "");
+            smap_save_locked();
+            g_st.stream_pct = 100;
+            double rate = g_sa.rate;
+            pthread_mutex_unlock(&g_mu);
+            /* slow = under 60 KB/s of transfer (a 320 kbps song needs 40): counted toward stream-low */
+            int64_t ms = cad_mono_ms() - t_start;
+            if(got_bytes > 0 && ms > 3000 && rate > 0 && rate < 60 * 1024) g_slow++;
+            else if(g_slow < 2) g_slow = 0;
+            LOG("stream ready: %s -> %s (%lld bytes in %lld ms)", key, g_sa.file, (long long)got_bytes, (long long)ms);
+            ui_notify(UI_WAKE_CADENCE);
+            return;
+        }
+        cad_url u; char tok[160];
+        if(!target(&u, tok)){ sleep(1); continue; }
+        char hdr[300] = "";
+        if(from > 0 || have_any){
+            int o = snprintf(hdr, sizeof hdr, "Range: bytes=%lld-\r\n", (long long)from);
+            if(etag[0] && o > 0) snprintf(hdr + o, sizeof hdr - (size_t)o, "If-Range: %s\r\n", etag);
+        }
+        sget_t g; memset(&g, 0, sizeof g);
+        g.fd = -1; g.at = from; g.stop_at = to > 0 ? to : 0; g.t0 = cad_mono_ms();
+        snprintf(g.tag, sizeof g.tag, "%.8s", hex);
+        cad_req rq; memset(&rq, 0, sizeof rq);
+        rq.url = &u; rq.method = "GET"; rq.path = path; rq.token = tok; rq.headers = hdr[0] ? hdr : NULL;
+        rq.sink = sget_sink; rq.sctx = &g; rq.on_head = sget_head; rq.cancel = dl_cancel; rq.idle_ms = 15000;
+        cad_resp resp;
+        int r = cad_http_do(&rq, &resp);
+        got_bytes += g.bytes;
+        if(g.fd >= 0){ if(sd_write_begin()){ fsync(g.fd); sd_write_end(); } close(g.fd); }
+        /* keep the part findable after a restart: its name, ETag and what it holds from the start */
+        pthread_mutex_lock(&g_mu);
+        if(g_sa.file[0] && !g_sa.complete){ smap_put_locked(key, g_sa.file, 1, cad_ranges_end_from(&g_sa.have, 0), g_sa.etag); smap_save_locked(); }
+        pthread_mutex_unlock(&g_mu);
+        if(g.boundary || g.reseek){ tries = 0; continue; }
+        if(r == CH_OK && (resp.status == 200 || resp.status == 206)){
+            pthread_mutex_lock(&g_mu);
+            if(g_sa.total <= 0) g_sa.total = g.at;   /* no length given: the body's end is the file's */
+            pthread_mutex_unlock(&g_mu);
+            tries = 0; continue;
+        }
+        if(g.fail == 2){ stream_fail(key, "card_full"); cadence_toast("Card full: couldn't load the song."); return; }
+        if(g.fail){ stream_fail(key, "card"); return; }
+        if(r == CH_E_CANCEL) break;
+        if(r == CH_OK){
+            if(resp.status == 401){ stream_fail(key, "unlinked"); common_status(401, ""); return; }
+            if(resp.status == 404 || resp.status == 410){ stream_fail(key, "not_found"); return; }
+            if(resp.status == 416){                  /* what we hold no longer fits: from the start */
+                pthread_mutex_lock(&g_mu); memset(&g_sa.have, 0, sizeof g_sa.have); g_sa.etag[0] = 0; g_sa.total = 0; pthread_mutex_unlock(&g_mu);
+                continue;
+            }
+            if(resp.status == 503 || resp.status == 429){   /* being made (transcoding) or too many: wait as told */
+                int ra = resp.retry_after > 0 ? resp.retry_after : resp.status == 429 ? 30 : 3;
+                for(int s = 0; s < ra * 5 && !dl_cancel(NULL); s++) usleep(200000);
+                continue;
+            }
+        }
+        /* the network: bytes came, so the link works: count again. Nothing held yet: a few quick tries, then the error
+         * (the queue shows it). A part already playing: patient, about 40 s (a Wi-Fi drop and its reconnect), while the
+         * player goes on with what it holds; the part stays for later either way */
+        if(g.bytes > 0) tries = 0;
+        LOG("stream %s: %s (status %d), try %d", key, cad_http_err(r), r == CH_OK ? resp.status : 0, tries + 1);
+        if(++tries >= (have_any ? 8 : 4)){ stream_fail(key, "network"); return; }
+        int wait_s = have_any ? (tries * 2 < 8 ? tries * 2 : 8) : tries;
+        for(int s = 0; s < wait_s * 5 && !dl_cancel(NULL); s++) usleep(200000);
+    }
+    pthread_mutex_lock(&g_mu);
+    if(!strcmp(g_sa.key, key) && !g_sa.complete) g_sa.key[0] = 0;   /* moved on: the part stays for later */
+    pthread_mutex_unlock(&g_mu);
 }
 static void *dl_worker(void *arg){
     (void)arg;
     lowest_priority();
-    smap_load();
+    pthread_mutex_lock(&g_mu); smap_load(); pthread_mutex_unlock(&g_mu);
     for(;;){
         char key[CAD_KEY_MAX] = "";
         pthread_mutex_lock(&g_mu);
         for(;;){
-            int ready_now = !g_want_now[0] || stream_file_for(g_want_now) || !strcmp(g_fail_key, g_want_now);
-            int ready_next = !g_want_next[0] || stream_file_for(g_want_next) || !strcmp(g_fail_key, g_want_next);
+            int ready_now = !g_want_now[0] || complete_locked(g_want_now) || !strcmp(g_fail_key, g_want_now);
+            int ready_next = !g_want_next[0] || complete_locked(g_want_next) || !strcmp(g_fail_key, g_want_next);
             if(atomic_load(&g_wifi) && linked_locked()){
                 if(!ready_now){ snprintf(key, sizeof key, "%s", g_want_now); break; }
                 if(!ready_next){ snprintf(key, sizeof key, "%s", g_want_next); break; }
@@ -1247,60 +1582,9 @@ static void *dl_worker(void *arg){
             pthread_cond_timedwait(&g_cv, &g_mu, &ts);
         }
         snprintf(g_dl_key, sizeof g_dl_key, "%s", key);
-        g_st.stream_pct = 0;
-        snprintf(g_st.stream_key, sizeof g_st.stream_key, "%s", key);
         pthread_mutex_unlock(&g_mu);
-        char hex[41], part[CAD_PATH_MAX], path[CAD_PATH_MAX + 64], enc[CAD_KEY_MAX * 3], ctype[96];
-        const char *profile = g_slow >= 2 ? "stream-low" : "stream";   /* Q11: two slow downloads drop to 192 kbps */
-        char hk[CAD_KEY_MAX + 16]; snprintf(hk, sizeof hk, "%s%s", key, profile);
-        sha1_hex(hk, hex);
-        if(!card_ready() || !sd_write_begin()){ sleep(2); continue; }
-        mkdirs(CADENCE_STREAM_DIR, 1);
-        sd_write_end();
-        snprintf(part, sizeof part, "%s/%s.part", CADENCE_STREAM_DIR, hex);
-        cad_urlenc(key, enc, sizeof enc);
-        snprintf(path, sizeof path, "/api/device/v1/songs/%s/audio?profile=%s", enc, profile);
-        int ra = 2, r = DL_NET;
-        int64_t t0 = cad_mono_ms();
-        for(int tries = 0; tries < 3; tries++){
-            r = download(path, part, NULL, dl_cancel, NULL, dl_progress, ctype, sizeof ctype, &ra, NULL);
-            if(r == DL_DIGEST && tries == 0){ unlink(part); continue; }   /* one fresh try */
-            if(r == DL_WAIT){ for(int s = 0; s < ra * 5 && !dl_cancel(NULL); s++) usleep(200000); tries--; if(dl_cancel(NULL)) break; continue; }
-            break;
-        }
-        if(r == DL_OK){
-            /* slow = under 60 KB/s of transfer (a 320 kbps song needs 40): counted toward stream-low */
-            int64_t ms = cad_mono_ms() - t0, sz = file_size(part);
-            if(sz > 0 && ms > 3000 && sz * 1000 / ms < 60 * 1024) g_slow++;
-            else if(g_slow < 2) g_slow = 0;
-            char fname[96]; snprintf(fname, sizeof fname, "%s.%s", hex, ext_for(ctype));
-            char final[CAD_PATH_MAX]; snprintf(final, sizeof final, "%s/%s", CADENCE_STREAM_DIR, fname);
-            int ok = sd_write_begin() && rename(part, final) == 0;
-            if(ok) sd_write_end();
-            if(ok){
-                pthread_mutex_lock(&g_mu);
-                int found = 0;
-                for(int i = 0; i < g_smap_n; i++) if(!strcmp(g_smap[i].key, key)){ snprintf(g_smap[i].file, sizeof g_smap[i].file, "%s", fname); found = 1; }
-                if(!found){
-                    if(g_smap_n == g_smap_cap){ int nc = g_smap_cap ? g_smap_cap * 2 : 32; smap_t *m = realloc(g_smap, sizeof *m * (size_t)nc); if(m){ g_smap = m; g_smap_cap = nc; } }
-                    if(g_smap_n < g_smap_cap){ snprintf(g_smap[g_smap_n].key, sizeof g_smap[0].key, "%s", key); snprintf(g_smap[g_smap_n].file, sizeof g_smap[0].file, "%s", fname); g_smap_n++; }
-                }
-                smap_save_locked();
-                g_st.stream_pct = 100;
-                pthread_mutex_unlock(&g_mu);
-                LOG("stream ready: %s -> %s", key, fname);
-                stream_prune();
-            }
-        } else if(r != DL_STOP){
-            const char *code = r == DL_GONE ? "not_found" : r == DL_FULL ? "card_full" : r == DL_CARD ? "card" : r == DL_DIGEST ? "digest" : r == DL_AUTH ? "unlinked" : "network";
-            pthread_mutex_lock(&g_mu);
-            snprintf(g_fail_key, sizeof g_fail_key, "%s", key); snprintf(g_fail_code, sizeof g_fail_code, "%s", code); g_fail_at = cad_mono_ms();
-            pthread_mutex_unlock(&g_mu);
-            if(r == DL_AUTH) common_status(401, "");
-            if(r == DL_FULL) cadence_toast("Card full: couldn't load the song.");
-            LOG("stream failed: %s (%s)", key, code);
-            if(r == DL_NET) sleep(2);
-        }
+        stream_song(key);
+        stream_prune();
         ui_notify(UI_WAKE_CADENCE);
     }
     return NULL;
@@ -1623,7 +1907,7 @@ static int sync_pass(void){
         /* streaming comes first: wait while a song for playback is being fetched */
         for(int w = 0; w < 600; w++){
             pthread_mutex_lock(&g_mu);
-            int busy = g_want_now[0] && !stream_file_for(g_want_now) && strcmp(g_fail_key, g_want_now);
+            int busy = g_want_now[0] && !complete_locked(g_want_now) && strcmp(g_fail_key, g_want_now);
             pthread_mutex_unlock(&g_mu);
             if(!busy || sync_cancel(NULL)) break;
             usleep(500000);
@@ -1722,7 +2006,8 @@ static int sync_pass(void){
         char *pend = NULL; size_t plen = 0, pcap = 0;
         fetch_playlists(&m, &pend, &plen, &pcap);
         if(complete) prune_playlists(&m);
-        if(pend || m.npls == 0){ write_file_atomic(CADENCE_DATA_DIR "/playlists.pending", pend ? pend : "", plen, 0644); changed |= m.npls > 0; }
+        /* the .m3u8 files stay beside the songs (for other players); the Disc's own playlists are not touched: Cadence's
+         * lists live in Apps > Cadence (owner decision), never in the Library */
         free(pend);
     }
     int have = ix.n; int64_t bytes = 0;
@@ -1739,7 +2024,7 @@ static int sync_pass(void){
         write_file_atomic(ETAG_FILE, e, (size_t)n, 0644);
         sd_write_end();
     }
-    if(changed) atomic_store(&g_cadence_rescan, 1);
+    (void)changed;                      /* no Library rescan: synced songs are Cadence's, not the Library's */
     snprintf(fail_json + fj, 20000 - fj, "]");
     const char *state = stopped || failed || !complete ? "partial" : "done";
     sync_report(state, have, m.nfiles, bytes, fail_json);

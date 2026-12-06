@@ -3,6 +3,7 @@
 #ifndef IPC_H
 #define IPC_H
 #include <stdint.h>
+#include <stddef.h>
 #include "track_path.h"
 
 /* Main-thread runtime #28 experiment. eligible means confirmed local BT intent;
@@ -83,7 +84,11 @@ static inline const char *ipc_display_title(const track_state_t *st){
 #define VOL_MAX 120   /* device MAX_VOL (sysconfig); a714 VV is on this same 0..120 scale */
 
 int  ipc_start(void);                  /* open queues + start thread; 0=ok */
-void ipc_get_state(track_state_t *out);
+void ipc_get_state(track_state_t *out);      /* with the display rules: the UI's own tags for its track, no file extensions */
+void ipc_get_raw_state(track_state_t *out);  /* exactly what the player reported */
+/* the tags to show while path plays (a Cadence song: its catalog's), whatever the player reads from the file; NULL clears */
+void ipc_set_track_override(const char *path, const char *title, const char *artist, const char *album, long dur_ms);
+int  ipc_track_override_path(char *out, size_t cap);
 /* Read-only complete A2 plus last accepted user toggle epoch and its A2 boundary.
  * Raw reply state 0=playing, 1=paused. Short replies carry have_track=0. */
 int ipc_resume_snapshot(track_state_t *out, unsigned *serial, unsigned *toggle, unsigned *after_report);
