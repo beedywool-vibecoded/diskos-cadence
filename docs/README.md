@@ -4,6 +4,7 @@
 
 ## Install
 
+- [First install of this fork](FIRST_INSTALL.md) - the short Linux steps for flashing this fork's UI.
 - [Install, upgrade, restore, and recover](INSTALL.md) - host setup, flashing steps, and error codes.
 - [1.2.2 release notes](RELEASE_NOTES_1.2.2.md) - additions, changes, and fixes.
 - [Release history](../CHANGELOG.md) - changes by version.
