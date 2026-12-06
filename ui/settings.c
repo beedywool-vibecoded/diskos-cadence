@@ -1839,9 +1839,10 @@ void setlist_refresh(void){
             const int lbl_h = lv_obj_get_height(lbl);
             const int body = lbl_h > 24 ? lbl_h : 24;
             const int lbl_y = 10 + (body - lbl_h) / 2;
+            const int sw_h = lv_obj_get_height(sw);   /* a theme's taller switch stays centred on the caption line */
             int end_y = 10 + body;
             lv_obj_set_y(lbl, lbl_y);
-            lv_obj_set_y(sw, 10 + (body - 24) / 2);
+            lv_obj_set_y(sw, 10 + (body - sw_h) / 2);
             if(reason){
                 lv_obj_set_y(reason, end_y + 2);
                 lv_obj_update_layout(row);

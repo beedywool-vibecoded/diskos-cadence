@@ -1387,4 +1387,4 @@ static const uint32_t PRESET_MATERIAL_LIGHT[THEME_CLR_COUNT] = {
     { "stone", PRESET_STONE_DARK, PRESET_STONE_LIGHT }, \
     { "zine", PRESET_ZINE_DARK, PRESET_ZINE_LIGHT }, \
     { "material", PRESET_MATERIAL_DARK, PRESET_MATERIAL_LIGHT },
-#define THEME_PRESET_NAMES_GENERATED "something", "hi-fi", "terminal", "bauhaus", "blueprint", "stone", "zine", "material"
+#define THEME_PRESET_NAMES_GENERATED "something", "hi-fi", "terminal", "bauhaus", "blueprint", "stone", "zine", "Material"
