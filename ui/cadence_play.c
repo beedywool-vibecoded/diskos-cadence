@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
-/* Cadence on the Disc: the UI-thread side (disc.md 5.4, 7, 8). Everything here runs on the LVGL thread from
+/* Cadence on the Disc: the UI-thread side (linked-devices.md 5.4, 7, 8). Everything here runs on the LVGL thread from
  * cadence_tick(), every 250 ms, and never blocks: files come from the dl worker, requests go through cadence.c.
  *
  *  - The Cadence queue: songs play one at a time from the reserved list slot in Single play-mode (a synced file
@@ -25,6 +25,11 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 static int tr_restart;                                 /* the queue started a file: a new play even when it is the same file */
 #define LOG(...) do{ fprintf(stderr, "cadence: " __VA_ARGS__); fputc('\n', stderr); }while(0)
 
@@ -199,18 +204,18 @@ static void play_open(const track_state_t *st){
     if(cur.length <= 0) cur.length = st->duration_ms > 0 ? st->duration_ms / 1000.0 : 0;
     if(!g_boot6[0]){ const char *b = cadence_boot_id(); int o = 0; for(; *b && o < 6; b++) if(*b != '-') g_boot6[o++] = *b; g_boot6[o] = 0; }
     const char *tab = cadence_device_tab();
-    int dev = 0; sscanf(tab, "disc-%d", &dev);
+    int dev = 0; sscanf(tab, "device-%d", &dev);
     /* the counter follows the uptime in seconds: unique within a boot even when mq_ui restarts (a counter from 0 would
      * repeat ids the server already has, and it keeps the first) */
     unsigned up = (unsigned)((now_mono() / 1000) % 1000000);
     g_play_counter = up > g_play_counter ? up : g_play_counter + 1;
-    snprintf(cur.id, sizeof cur.id, "dk%d-%s-%06u", dev, g_boot6, g_play_counter % 1000000);
+    snprintf(cur.id, sizeof cur.id, "d%d-%s-%06u", dev, g_boot6, g_play_counter % 1000000);
     cur.mono = now_mono();
     int64_t off;
     if(cadence_clock(&off)){ cur.at = cur.mono + off; snprintf(cur.clock, sizeof cur.clock, "server"); }
     else { cur.at = now_real(); snprintf(cur.clock, sizeof cur.clock, cur.at > 1735689600000LL ? "device" : "estimated"); }
     snprintf(cur.boot, sizeof cur.boot, "%s", cadence_boot_id());
-    snprintf(cur.via, sizeof cur.via, "%s", strstr(st->path, "/.diskos/cadence/stream/") ? "stream" : "card");
+    snprintf(cur.via, sizeof cur.via, "%s", strstr(st->path, "/.diskos/cadence/stream/") ? "stream" : "storage");
     open_play = 1; counted_sent = 0;
 }
 static void tracker_tick(void){
@@ -236,11 +241,12 @@ static void tracker_tick(void){
         return;
     }
     if(!open_play) return;
-    /* listened grows only while the position moves forward (disc.md 8) */
+    /* listened grows only while the position moves forward (linked-devices.md 8) */
     if(ui_is_playing() && st.position_ms >= 0){
         if(tr_last_pos >= 0){
             long d = st.position_ms - tr_last_pos;
             if(d > 0 && d <= 4000 && d <= (t - tr_last_t) + 1500) cur.listened += d / 1000.0;
+            if(cur.length > 0 && cur.listened > cur.length) cur.listened = cur.length;   /* a restart of the same file */
         }
         tr_last_pos = st.position_ms;
     } else if(st.position_ms >= 0) tr_last_pos = st.position_ms;
@@ -259,9 +265,11 @@ static void state_tick(void){
     if(!up){ was_up = 0; return; }
     track_state_t st; ipc_get_state(&st);
     int playing = ui_is_playing();
-    char s[400];
+    char s[400], lkey[CAD_KEY_MAX], lcover[72] = "";
     long pos_bucket = st.position_ms / 1000;
-    snprintf(s, sizeof s, "%s|%d|%d|%d|%d", st.have_track ? st.path : "", playing, ps == PS_OWNED ? qi : -1, st.volume, ps);
+    /* the Disc's own file: its sidecar cover's hash (worked out by the net worker), so the server can ask for it */
+    if(ps != PS_OWNED && st.have_track && !cadence_key_for_path(st.path, lkey, sizeof lkey)) cadence_local_cover(st.path, lcover, sizeof lcover);
+    snprintf(s, sizeof s, "%s|%d|%d|%d|%d|%.8s", st.have_track ? st.path : "", playing, ps == PS_OWNED ? qi : -1, st.volume, ps, lcover);
     int64_t t = now_mono();
     static long last_pos_s = -1;
     int jumped = last_pos_s >= 0 && (pos_bucket < last_pos_s - 1 || pos_bucket > last_pos_s + 3);   /* a seek: at once */
@@ -292,6 +300,7 @@ static void state_tick(void){
         if(strncmp(items[0].key, "local:", 6) && cst_song_get(items[0].key, &so)) snprintf(items[0].art, sizeof items[0].art, "%s", so.art);
         snprintf(items[0].title, sizeof items[0].title, "%s", st.title); snprintf(items[0].artist, sizeof items[0].artist, "%s", st.artist);
         snprintf(items[0].album, sizeof items[0].album, "%s", st.album);
+        if(!strncmp(items[0].key, "local:", 6)) snprintf(items[0].cover_hash, sizeof items[0].cover_hash, "%s", lcover);
         items[0].duration = st.duration_ms / 1000.0;
         cs.have = 1; cs.n = 1; cs.index = 0;
     }
@@ -423,8 +432,66 @@ static void rescan_tick(void){
     if(scanner_start() == 0){ atomic_store(&g_cadence_rescan, 0); waiting = 1; }
 }
 
+/* ================================================================ Bluetooth next / previous (AVRCP)
+ * Headphones' next / previous reach the stock player as MPRIS method calls from BlueZ. In Single mode they have nowhere
+ * to go, so while the Cadence queue plays a dbus-monitor child watches those calls and moves the queue instead. */
+#define DBUS_MONITOR "/usr/bin/dbus-monitor"
+static pid_t g_mon = -1;
+static int g_mon_fd = -1;
+static int64_t g_mon_retry;
+static char g_mon_line[512]; static size_t g_mon_len;
+static void avrcp_stop(void){
+    if(g_mon > 0){ kill(g_mon, SIGKILL); while(waitpid(g_mon, NULL, 0) < 0 && errno == EINTR){} }
+    if(g_mon_fd >= 0) close(g_mon_fd);
+    g_mon = -1; g_mon_fd = -1; g_mon_len = 0;
+}
+static void avrcp_start(void){
+    int p[2];
+    if(access(DBUS_MONITOR, X_OK) || pipe2(p, O_CLOEXEC)) return;
+    pid_t owner = getpid(), pid = fork();
+    if(pid < 0){ close(p[0]); close(p[1]); return; }
+    if(!pid){
+        if(prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) _exit(126);
+        dup2(p[1], 1);
+        int nul = open("/dev/null", O_RDWR); if(nul >= 0){ dup2(nul, 0); dup2(nul, 2); }
+        for(int fd = 3; fd < 1024; fd++) close(fd);
+        char *const argv[] = { "dbus-monitor", "--system", "type='method_call',interface='org.mpris.MediaPlayer2.Player'", NULL };
+        execv(DBUS_MONITOR, argv);
+        _exit(127);
+    }
+    close(p[1]);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    g_mon = pid; g_mon_fd = p[0]; g_mon_len = 0;
+    LOG("avrcp: watching MPRIS next/previous (pid %d)", (int)pid);
+}
+static void avrcp_line(const char *l){
+    if(!strstr(l, "method call") || !strstr(l, "interface=org.mpris.MediaPlayer2.Player")) return;
+    const char *m = strstr(l, "member=");
+    if(!m) return;
+    m += 7;
+    if(!strncmp(m, "Next", 4) && (m[4] == 0 || m[4] == ' ' || m[4] == '\n')){ LOG("avrcp: next"); cadence_play_transport(1); }
+    else if(!strncmp(m, "Previous", 8) && (m[8] == 0 || m[8] == ' ' || m[8] == '\n')){ LOG("avrcp: previous"); cadence_play_transport(0); }
+}
+static void avrcp_tick(void){
+    int want = ps != PS_IDLE;
+    if(!want){ if(g_mon > 0) avrcp_stop(); return; }
+    int64_t t = now_mono();
+    if(g_mon < 0){ if(t >= g_mon_retry){ g_mon_retry = t + 30000; avrcp_start(); } return; }
+    for(;;){
+        char b[512];
+        ssize_t n = read(g_mon_fd, b, sizeof b);
+        if(n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        if(n <= 0){ avrcp_stop(); break; }   /* the monitor ended (no bus, no right to watch): tried again in 30 s */
+        for(ssize_t i = 0; i < n; i++){
+            if(b[i] == '\n'){ g_mon_line[g_mon_len] = 0; avrcp_line(g_mon_line); g_mon_len = 0; }
+            else if(g_mon_len < sizeof g_mon_line - 1) g_mon_line[g_mon_len++] = b[i];
+        }
+    }
+}
+
 void cadence_play_tick(void){
     command_tick();
+    avrcp_tick();
     queue_tick();
     stream_hint();
     tracker_tick();

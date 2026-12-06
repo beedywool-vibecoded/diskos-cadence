@@ -228,6 +228,7 @@ int cad_parse_hello(const char *js, size_t n, cad_hello *h){
     sub_obj(js, n, "device", &o, &ol);
     h->device_id = (int)cad_json_int(o, ol, "id", 0);
     cad_json_str(o, ol, "name", h->device_name, sizeof h->device_name);
+    cad_json_str(o, ol, "icon", h->device_icon, sizeof h->device_icon);
     sub_obj(js, n, "account", &o, &ol);
     cad_json_str(o, ol, "name", h->account_name, sizeof h->account_name);
     cad_json_str(o, ol, "hash", h->account_hash, sizeof h->account_hash);
@@ -252,6 +253,8 @@ int cad_parse_hello(const char *js, size_t n, cad_hello *h){
     h->sync_charging_only = cad_json_bool(o, ol, "chargingOnly", 0);
     h->sync_cap_bytes = cad_json_int(o, ol, "capBytes", 0);
     h->sync_keep_free = cad_json_int(o, ol, "keepFreeBytes", 1000000000LL);
+    if(!cad_json_str(o, ol, "folder", h->sync_folder, sizeof h->sync_folder) || !cad_folder_ok(h->sync_folder))
+        snprintf(h->sync_folder, sizeof h->sync_folder, "Cadence");
     if(cad_json_find(o, ol, "playlists", &v)){ h->sync_playlists = cad_json_array(v, NULL, NULL); h->sync_playlists_v = v; }
     if(cad_json_find(o, ol, "picks", &v)){ h->sync_picks = cad_json_array(v, NULL, NULL); h->sync_picks_v = v; }
     if(h->sync_playlists < 0) h->sync_playlists = 0;
@@ -327,6 +330,7 @@ int cad_parse_record(const char *line, size_t n, cad_rec *r){
     cad_json_str(line, n, "reason", r->reason, sizeof r->reason);
     cad_json_str(line, n, "cursor", r->cursor, sizeof r->cursor);
     cad_json_str(line, n, "etag", r->etag, sizeof r->etag);
+    cad_json_str(line, n, "folder", r->folder, sizeof r->folder);
     cad_json_str(line, n, "sha256", r->sha256, sizeof r->sha256);
     cad_json_str(line, n, "path", r->path, sizeof r->path);
     cad_json_str(line, n, "cover", r->cover, sizeof r->cover);
@@ -641,7 +645,7 @@ int cad_http_parse_head(const char *head, size_t n, cad_resp *r){
             else if(IS("repr-digest")) hdr_copy(r->repr_digest, sizeof r->repr_digest, val, strlen(val));
             else if(IS("date")) hdr_copy(r->date, sizeof r->date, val, strlen(val));
             else if(IS("x-cadence-rev")) hdr_copy(r->x_rev, sizeof r->x_rev, val, strlen(val));
-            else if(IS("retry-after")) r->retry_after = atoi(val);
+            else if(IS("retry-after")){ if(val[0] >= '0' && val[0] <= '9') r->retry_after = atoi(val); else hdr_copy(r->retry_date, sizeof r->retry_date, val, strlen(val)); }
             else if(IS("content-range")){
                 long long a = -1, b = -1, t = -1;
                 if(sscanf(val, "bytes %lld-%lld/%lld", &a, &b, &t) >= 2){ r->range_start = a; r->range_total = t; }
@@ -650,6 +654,11 @@ int cad_http_parse_head(const char *head, size_t n, cad_resp *r){
 #undef IS
         }
         p = le;
+    }
+    /* Retry-After as a date: the seconds from the answer's own Date (the Disc's clock may be wrong), at least 1 */
+    if(!r->retry_after && r->retry_date[0]){
+        int64_t a = cad_http_date_ms(r->retry_date), b = cad_http_date_ms(r->date);
+        if(a > 0 && b > 0) r->retry_after = a > b ? (int)((a - b + 999) / 1000) : 1;
     }
     return 1;
 }
@@ -741,8 +750,16 @@ void cad_hex(const unsigned char *in, size_t n, char *out){
 }
 
 /* ================================================================ paths */
-int cad_path_ok(const char *rel){
-    if(!rel || strncmp(rel, "Cadence/", 8)) return 0;
+int cad_path_ok(const char *rel){ return cad_path_in(rel, "Cadence"); }
+static int parts(const char *p){ int k = 1; for(; *p; p++) k += *p == '/'; return k; }
+int cad_folder_ok(const char *f){ return f && f[0] && strlen(f) <= 80 && parts(f) <= 3 && cad_path_safe(f); }
+int cad_path_in(const char *rel, const char *folder){
+    size_t fl = folder ? strlen(folder) : 0;
+    if(!rel || !cad_folder_ok(folder) || strncasecmp(rel, folder, fl) || rel[fl] != '/') return 0;
+    return cad_path_safe(rel) && parts(rel) > parts(folder);
+}
+int cad_path_safe(const char *rel){
+    if(!rel || !rel[0]) return 0;
     size_t total = strlen(rel);
     if(total > 240) return 0;
     const char *c = rel;
@@ -818,7 +835,7 @@ int cad_index_load(cad_index *ix, const char *file){
         if(!tsv_field(&p, e.key, sizeof e.key) || !tsv_field(&p, e.rev, sizeof e.rev) || !tsv_field(&p, e.path, sizeof e.path)) continue;
         tsv_field(&p, sz, sizeof sz); tsv_field(&p, wr, sizeof wr);
         e.size = strtoll(sz, NULL, 10); e.written = strtoll(wr, NULL, 10);
-        if(!e.key[0] || !cad_path_ok(e.path)) continue;
+        if(!e.key[0] || !cad_path_safe(e.path)) continue;
         if(cad_index_put(ix, &e) < 0){ fclose(f); return -1; }
     }
     fclose(f);
@@ -890,7 +907,7 @@ int cad_index_replay(cad_index *ix, const char *file){
         if(!tsv_field(&p, e.key, sizeof e.key) || !tsv_field(&p, e.rev, sizeof e.rev) || !tsv_field(&p, e.path, sizeof e.path)) continue;
         tsv_field(&p, sz, sizeof sz); tsv_field(&p, wr, sizeof wr);
         e.size = strtoll(sz, NULL, 10); e.written = strtoll(wr, NULL, 10);
-        if(!e.key[0] || !cad_path_ok(e.path)) continue;
+        if(!e.key[0] || !cad_path_safe(e.path)) continue;
         if(cad_index_put(ix, &e) == 0) n++;
     }
     fclose(f);
@@ -1152,18 +1169,17 @@ int cad_state_json(const cad_state *s, char *out, size_t cap){
             const char *colon = strchr(q->key, ':');
             char src[40] = "device", id[CAD_KEY_MAX];
             int local = !colon || !strncmp(q->key, "local:", 6);
-            if(local) snprintf(id, sizeof id, "%s:%.200s", s->device_id ? s->device_id : "disc", q->key);
+            if(local) snprintf(id, sizeof id, "%s:%.200s", s->device_id ? s->device_id : "device", q->key);
             else { size_t sl = (size_t)(colon - q->key); if(sl >= sizeof src) sl = sizeof src - 1; memcpy(src, q->key, sl); src[sl] = 0; snprintf(id, sizeof id, "%s", colon + 1); }
             if(jraw(&o, &left, "%s{", i ? "," : "") || jq(&o, &left, "id", id) || jq(&o, &left, "source", src)
                || jq(&o, &left, "title", q->title) || jq(&o, &left, "artist", q->artist) || jq(&o, &left, "album", q->album)) return -1;
-            if(local && (jq(&o, &left, "deviceId", s->device_id ? s->device_id : "disc") || jq(&o, &left, "deviceName", s->device_name ? s->device_name : "Snowsky Disc"))) return -1;
             if(q->art[0] && jq(&o, &left, "art", q->art)) return -1;
             if(q->cover_hash[0] && jq(&o, &left, "coverHash", q->cover_hash)) return -1;
             if(jraw(&o, &left, "\"duration\":%.1f}", q->duration)) return -1;
         }
         if(jraw(&o, &left, "],\"index\":%d,\"position\":%.1f,\"playing\":%s,\"rate\":1}", s->index, s->position, s->playing ? "true" : "false")) return -1;
     }
-    if(jraw(&o, &left, ",\"disc\":{\"volume\":%d,\"battery\":%d,\"charging\":%s,\"output\":\"headphones\","
+    if(jraw(&o, &left, ",\"device\":{\"volume\":%d,\"battery\":%d,\"charging\":%s,\"output\":\"headphones\","
                        "\"storage\":{\"free\":%lld,\"total\":%lld,\"cadence\":%lld},",
             s->volume, s->battery, s->charging ? "true" : "false", (long long)s->free_bytes, (long long)s->total_bytes, (long long)s->cadence_bytes)) return -1;
     if(jraw(&o, &left, "\"sync\":{") || jq(&o, &left, "state", s->sync_state ? s->sync_state : "idle")

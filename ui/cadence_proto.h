@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
-/* Cadence on the Disc: the protocol's pure parts (docs/CADENCE.md; the server's docs/disc.md is the source of truth).
+/* Cadence on the Disc: the protocol's pure parts (docs/CADENCE.md; the server's docs/linked-devices.md is the source of truth).
  * No LVGL, no sockets, no threads: JSON field reading, NDJSON records, the SSE line parser, HTTP head and chunked
  * decoding, URL handling, path safety, the card index (index.tsv), the manifest diff, play records and the offline play
  * queue file. Everything here is bounded and unit-tested (tests/cadence_test.c). */
@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CAD_API_VERSION 1           /* /api/disc/v1 */
+#define CAD_API_VERSION 1           /* /api/device/v1 */
 #define CAD_CLIENT_VERSION 1        /* this client's version, compared with hello.minClient */
 #define CAD_KEY_MAX 320             /* "<source>:<id>", at most 300 bytes per the protocol */
 #define CAD_TXT 192
@@ -44,6 +44,8 @@ typedef struct {
     int remote_enabled, remote_volume_max, remote_allow_play, discord_show;
     cad_span sync_picks_v, sync_playlists_v;   /* the arrays, pointing into the parsed body */
     char sync_mode[16];             /* liked | everything | picks | off */
+    char sync_folder[96];           /* settings.sync.folder: where synced music goes on the card ("Cadence") */
+    char device_icon[32];
     int sync_liked, sync_everything, sync_wifi_only, sync_charging_only, sync_playlists, sync_picks;
     int64_t sync_cap_bytes, sync_keep_free;
 } cad_hello;
@@ -69,7 +71,7 @@ typedef struct {
     int track, disc, year, liked, plays, count, more, keep, size_exact;
     double dur;
     int64_t size, added, updated, now, total, cap_bytes, bytes, liked_at;
-    char cursor[64], etag[96], sha256[72];
+    char cursor[64], etag[96], sha256[72], folder[96];
     char path[CAD_PATH_MAX], cover[CAD_PATH_MAX];
     cad_span songs;   /* playlist / likes: the "songs" array, pointing into the parsed line (valid while it lives) */
 } cad_rec;
@@ -131,6 +133,7 @@ typedef struct {
     int64_t content_length, range_start, range_total;
     int retry_after;
     char etag[128], content_type[96], repr_digest[128], date[64], x_rev[96], code[48];
+    char retry_date[64];      /* Retry-After as an HTTP date (retry_after is then worked out against Date) */
 } cad_resp;
 /* Parse "HTTP/1.1 200 OK\r\nName: value\r\n...\r\n\r\n" (head = up to and including the blank line). 1 ok */
 int cad_http_parse_head(const char *head, size_t n, cad_resp *r);
@@ -147,7 +150,10 @@ void cad_hex(const unsigned char *in, size_t n, char *out);   /* out: 2n + 1 */
 /* ---- paths on the card (7.1) ---- */
 /* A manifest path is accepted only when: relative, starts with "Cadence/", no "..", no empty, "." or dot-led
  * components, no backslash or FAT-forbidden character, no control byte, each component <= 80 bytes, whole <= 240. */
-int cad_path_ok(const char *rel);
+int cad_path_ok(const char *rel);                         /* cad_path_in(rel, "Cadence") */
+int cad_path_safe(const char *rel);                       /* the rules without the folder (an index line) */
+int cad_folder_ok(const char *folder);                    /* sync.folder: 1 to 3 safe parts, never a dot-led one */
+int cad_path_in(const char *rel, const char *folder);     /* safe and under folder/ */
 
 /* ---- the card index: Cadence/.cadence/index.tsv (7.5) ---- */
 typedef struct { char key[CAD_KEY_MAX], rev[64], path[CAD_PATH_MAX], fp[72]; int64_t size, written; } cad_idx_ent;

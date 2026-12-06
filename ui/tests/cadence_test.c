@@ -42,8 +42,8 @@ static void t_json(void){
 
 static void t_answers(void){
     const char *hello = "{\"api\":1,\"minClient\":1,\"now\":1796467300000,\"server\":{\"name\":\"Cadence\",\"revision\":\"a1b2c3d\"},"
-        "\"device\":{\"id\":7,\"name\":\"Snowsky Disc\"},\"account\":{\"name\":\"Beedy\",\"hash\":\"3f9a1c0e\"},"
-        "\"settings\":{\"sync\":{\"liked\":true,\"playlists\":[\"pl:Qw3rTy\",\"smart:Zx81\"],\"everything\":false,\"picks\":[],\"capBytes\":64000000000},"
+        "\"device\":{\"id\":7,\"name\":\"Snowsky Disc\",\"icon\":\"album\"},\"account\":{\"name\":\"Beedy\",\"hash\":\"3f9a1c0e\"},"
+        "\"settings\":{\"sync\":{\"folder\":\"Music/Cadence\",\"liked\":true,\"playlists\":[\"pl:Qw3rTy\",\"smart:Zx81\"],\"everything\":false,\"picks\":[],\"capBytes\":64000000000},"
         "\"remote\":{\"enabled\":true,\"volumeMax\":90,\"allowPlay\":true},\"discord\":{\"show\":true}},"
         "\"libraryCursor\":\"v1.48213\",\"manifestEtag\":\"\\\"m-9c1e\\\"\",\"rotate\":false,\"discordLinked\":true,\"limits\":{\"playsBatch\":100,\"pageMax\":500}}";
     cad_hello h;
@@ -53,13 +53,14 @@ static void t_answers(void){
     STREQ(h.manifest_etag, "\"m-9c1e\"");
     CHECK(h.remote_volume_max == 90 && h.discord_show && h.discord_linked && h.sync_liked && !h.sync_everything);
     CHECK(h.sync_playlists == 2 && h.sync_picks == 0 && h.sync_cap_bytes == 64000000000LL);
+    STREQ(h.sync_folder, "Music/Cadence"); STREQ(h.device_icon, "album");
     CHECK(!cad_parse_hello(S("{\"detail\":\"x\"}"), &h));
     cad_link_start ls;
     CHECK(cad_parse_link_start(S("{\"deviceCode\":\"Gx7abc\",\"userCode\":\"K7QM-4XPD\",\"verifyUrl\":\"https://c.example/link-disc?code=K7QM4XPD\",\"expiresIn\":600,\"interval\":5,\"now\":1}"), &ls));
     STREQ(ls.user_code, "K7QM-4XPD"); CHECK(ls.interval == 5 && ls.expires_in == 600);
     cad_link_ok ok;
-    CHECK(cad_parse_link_ok(S("{\"token\":\"dk_q3V\",\"device\":{\"id\":7,\"name\":\"Snowsky Disc\"},\"account\":{\"name\":\"Beedy\",\"hash\":\"3f9a1c0e\"},\"now\":2}"), &ok));
-    STREQ(ok.token, "dk_q3V"); CHECK(ok.device_id == 7);
+    CHECK(cad_parse_link_ok(S("{\"token\":\"ld_q3V\",\"device\":{\"id\":7,\"name\":\"Snowsky Disc\"},\"account\":{\"name\":\"Beedy\",\"hash\":\"3f9a1c0e\"},\"now\":2}"), &ok));
+    STREQ(ok.token, "ld_q3V"); CHECK(ok.device_id == 7);
     cad_hello h2;
     const char *hj = "{\"api\":1,\"minClient\":1,\"now\":5,\"device\":{\"id\":7,\"name\":\"Disc\"},\"account\":{\"name\":\"B\",\"hash\":\"3f9a1c0e\"},"
                      "\"settings\":{\"sync\":{\"mode\":\"picks\",\"liked\":true,\"playlists\":[\"pl:a\"],\"picks\":[\"al:7d1f03bb\",\"added:X\"],\"capBytes\":0,\"keepFreeBytes\":1000,\"chargingOnly\":true},"
@@ -68,6 +69,7 @@ static void t_answers(void){
     STREQ(h2.sync_mode, "picks"); CHECK(h2.sync_picks == 2 && h2.sync_playlists == 1 && h2.sync_charging_only && !h2.remote_enabled);
     CHECK(h2.remote_volume_max == 90 && h2.discord_show && h2.rotate && h2.device_id == 7 && h2.sync_keep_free == 1000);
     STREQ(h2.manifest_etag, "\"m-1\""); CHECK(h2.sync_picks_v.n > 0);
+    STREQ(h2.sync_folder, "Cadence");   /* no folder: the default */
     CHECK(!cad_parse_link_ok(S("{\"token\":\"bad token\\r\\nX: y\"}"), &ok));   /* header injection refused */
     char code[32], detail[64];
     cad_parse_error(S("{\"detail\":\"This song is no longer on Google Drive.\",\"code\":\"song_gone\"}"), code, sizeof code, detail, sizeof detail);
@@ -100,7 +102,7 @@ static void t_records(void){
     const char *file = "{\"t\":\"file\",\"key\":\"added:X\",\"rev\":\"r-5e1d0a\",\"path\":\"Cadence/Kessoku Band/Kessoku Band/03 Kessoku.flac\",\"fmt\":\"flac\",\"size\":9338210,\"sizeExact\":true,\"sha256\":\"b194\",\"dur\":233.4,\"cover\":null,\"why\":[\"liked\"]}";
     CHECK(cad_parse_record(S(file), &r) && r.t == CR_FILE && r.size_exact);
     STREQ(r.rev, "r-5e1d0a"); STREQ(r.path, "Cadence/Kessoku Band/Kessoku Band/03 Kessoku.flac");
-    /* disc.md protocol 1 rev 2: likedAt, artistKey, playlist rev, list items, the manifest's mode */
+    /* linked-devices.md protocol 1 rev 2: likedAt, artistKey, playlist rev, list items, the manifest's mode */
     CHECK(cad_parse_record(S("{\"t\":\"song\",\"key\":\"added:Y\",\"artistKey\":\"ar:51c2a9e0\",\"liked\":true,\"likedAt\":1790000000000}"), &r));
     STREQ(r.artist_key, "ar:51c2a9e0"); CHECK(r.liked_at == 1790000000000LL);
     CHECK(cad_parse_record(S("{\"t\":\"playlist\",\"seq\":5,\"key\":\"pl:Qw3rTy\",\"name\":\"Road\",\"count\":42,\"rev\":\"p-1c9e2a\"}"), &r) && r.t == CR_PLAYLIST);
@@ -210,6 +212,13 @@ static void t_http(void){
     CHECK(cad_http_date_ms(r.date) == 1796551200000LL);
     CHECK(cad_http_date_ms("garbage") == -1);
     CHECK(!cad_http_parse_head(S("SSH-2.0\r\n\r\n"), &r));
+    /* 429: Retry-After as an HTTP date, against the answer's Date */
+    const char *h429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Sun, 06 Dec 2026 10:01:30 GMT\r\n"
+                       "Date: Sun, 06 Dec 2026 10:00:00 GMT\r\nContent-Length: 0\r\n\r\n";
+    CHECK(cad_http_parse_head(S(h429), &r) && r.status == 429 && r.retry_after == 90);
+    const char *h429b = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Sun, 06 Dec 2026 09:59:00 GMT\r\n"
+                        "Date: Sun, 06 Dec 2026 10:00:00 GMT\r\nContent-Length: 0\r\n\r\n";
+    CHECK(cad_http_parse_head(S(h429b), &r) && r.retry_after == 1);   /* a date already past: at least a second */
 
     /* chunked, fed in odd pieces */
     const char *ch = "4\r\nWiki\r\n5;ext=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nTrailer: x\r\n\r\n";
@@ -236,6 +245,13 @@ static void t_paths(void){
     char longc[120]; memset(longc, 'a', sizeof longc); longc[sizeof longc - 1] = 0;
     char p[200]; snprintf(p, sizeof p, "Cadence/%s.mp3", longc);
     CHECK(!cad_path_ok(p));
+    /* sync.folder (linked-devices.md 6.1, 6.2): 1 to 3 parts, paths under it only */
+    CHECK(cad_folder_ok("Cadence") && cad_folder_ok("Music/Cadence") && cad_folder_ok("a/b/c"));
+    CHECK(!cad_folder_ok("a/b/c/d") && !cad_folder_ok("") && !cad_folder_ok(".diskos") && !cad_folder_ok("../x") && !cad_folder_ok("/abs"));
+    CHECK(cad_path_in("Music/Cadence/A/B/01 x.flac", "Music/Cadence"));
+    CHECK(!cad_path_in("Music/Other/x.flac", "Music/Cadence") && !cad_path_in("Music/Cadence", "Music/Cadence"));
+    CHECK(!cad_path_in("Music/CadenceX/x.flac", "Music/Cadence") && !cad_path_in("Music/Cadence/../x.flac", "Music/Cadence"));
+    CHECK(cad_path_safe("Old/A/x.mp3") && !cad_path_safe("Old/../x.mp3") && !cad_path_safe(""));
 }
 
 static int64_t fake_size(void *ctx, const char *path){
@@ -311,24 +327,24 @@ static void t_plays(void){
     CHECK(mkdtemp(dir) != NULL);
     char file[256]; snprintf(file, sizeof file, "%s/plays.jsonl", dir);
     cad_play p; memset(&p, 0, sizeof p);
-    snprintf(p.id, sizeof p.id, "dk7-4b1e9a-000001"); snprintf(p.key, sizeof p.key, "added:Xk2m");
+    snprintf(p.id, sizeof p.id, "d7-4b1e9a-000001"); snprintf(p.key, sizeof p.key, "added:Xk2m");
     snprintf(p.title, sizeof p.title, "Kes\"soku"); snprintf(p.artist, sizeof p.artist, "Kessoku Band"); snprintf(p.album, sizeof p.album, "KB");
-    snprintf(p.end, sizeof p.end, "finished"); snprintf(p.via, sizeof p.via, "card"); snprintf(p.clock, sizeof p.clock, "server");
+    snprintf(p.end, sizeof p.end, "finished"); snprintf(p.via, sizeof p.via, "storage"); snprintf(p.clock, sizeof p.clock, "server");
     p.at = 1796460000000LL; p.listened = 228.7; p.length = 233.4; p.mono = 12345;
     char line[2048];
     int n = cad_play_json(&p, line, sizeof line);
     CHECK(n > 0 && strstr(line, "\"source\":\"added\"") && strstr(line, "\"id\":\"Xk2m\"") && strstr(line, "Kes\\\"soku"));
     cad_play q;
     CHECK(cad_play_parse(line, (size_t)n, &q)); STREQ(q.title, "Kes\"soku"); CHECK(q.at == p.at && q.listened > 228.6);
-    for(int i = 0; i < 5; i++){ snprintf(p.id, sizeof p.id, "dk7-4b1e9a-%06d", i); CHECK(cad_queue_append(file, &p) == 0); }
+    for(int i = 0; i < 5; i++){ snprintf(p.id, sizeof p.id, "d7-4b1e9a-%06d", i); CHECK(cad_queue_append(file, &p) == 0); }
     CHECK(cad_queue_count(file) == 5);
     FILE *f = fopen(file, "a"); fputs("{\"id\":\"torn", f); fclose(f);   /* a power cut mid-line */
     cad_play got[3]; int used;
     CHECK(cad_queue_peek(file, got, 3, &used) == 3 && used == 3);
-    STREQ(got[2].id, "dk7-4b1e9a-000002");
+    STREQ(got[2].id, "d7-4b1e9a-000002");
     CHECK(cad_queue_pop(file, used) == 0);
     CHECK(cad_queue_peek(file, got, 3, &used) == 2 && used == 2);   /* the torn tail is not a play */
-    STREQ(got[0].id, "dk7-4b1e9a-000003");
+    STREQ(got[0].id, "d7-4b1e9a-000003");
     char body[8192];
     CHECK(cad_plays_body(got, 2, body, sizeof body) > 0 && !strncmp(body, "{\"plays\":[{", 11));
     CHECK(cad_plays_body(got, 2, body, 40) == -1);
@@ -361,11 +377,14 @@ static void t_clock_state(void){
     snprintf(q[1].key, sizeof q[1].key, "local:a|b|c"); snprintf(q[1].title, sizeof q[1].title, "My rip");
     cad_state s; memset(&s, 0, sizeof s);
     s.have = 1; s.n = 2; s.queue = q; s.index = 1; s.position = 81.5; s.playing = 1; s.volume = 64; s.battery = 78;
-    s.device_id = "disc-7"; s.device_name = "Snowsky Disc"; s.sync_state = "idle";
+    s.device_id = "device-7"; s.device_name = "Snowsky Disc"; s.sync_state = "idle";
     char out[4096];
     CHECK(cad_state_json(&s, out, sizeof out) > 0);
     CHECK(strstr(out, "{\"id\":\"Xk2m\",\"source\":\"added\"") != NULL);
-    CHECK(strstr(out, "\"source\":\"device\"") && strstr(out, "\"deviceId\":\"disc-7\""));
+    CHECK(strstr(out, "\"source\":\"device\"") && strstr(out, "\"id\":\"device-7:local:a|b|c\""));
+    CHECK(strstr(out, ",\"device\":{\"volume\":64") != NULL && !strstr(out, "\"disc\""));
+    snprintf(q[1].cover_hash, sizeof q[1].cover_hash, "abc123");
+    CHECK(cad_state_json(&s, out, sizeof out) > 0 && strstr(out, "\"coverHash\":\"abc123\""));
     CHECK(strstr(out, "\"index\":1,\"position\":81.5,\"playing\":true") != NULL);
     s.have = 0;
     CHECK(cad_state_json(&s, out, sizeof out) > 0 && !strncmp(out, "{\"state\":null,", 14));

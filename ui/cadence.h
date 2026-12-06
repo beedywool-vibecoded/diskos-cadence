@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 /* Cadence on the Disc: link, browse, stream, sync, remote control, play history and Discord presence through the
- * owner's Cadence server (docs/CADENCE.md, the server's docs/disc.md).
+ * owner's Cadence server (docs/CADENCE.md, the server's docs/linked-devices.md).
  *
  * Threads (all network and card work is off the LVGL thread, at the lowest CPU and disk priority):
  *   net   REST: link, hello, library deltas, plays, state, acks, settings
@@ -38,7 +38,7 @@ typedef struct {
     /* sync */
     int sync_state, sync_done, sync_total, sync_failed, sync_have;
     int64_t sync_bytes_done, sync_bytes_total, sync_last;
-    char sync_note[160];
+    char sync_note[160], sync_folder[96];   /* sync_folder: settings.sync.folder ("Cadence"), set in Cadence */
     int sync_mode, sync_playlists, sync_picks, sync_charging_only, sync_other_account;
     int64_t sync_cap;
     /* settings */
@@ -54,11 +54,11 @@ void cadence_status_get(cadence_status *s);
 int  cadence_linked(void);
 
 /* linking (UI thread) */
-void cadence_link_begin(const char *server);              /* "Get a code" (disc.md 3: the code is typed in Cadence) */
+void cadence_link_begin(const char *server);              /* "Get a code" (linked-devices.md 3: the code is typed in Cadence) */
 void cadence_link_cancel(void);
 void cadence_unlink(void);
-/* settings (UI thread). Show on Discord, remote control and its volume limit are per-Disc settings changed in Cadence
- * (Settings > Discs): disc.md gives the Disc no call to change them, so the Disc shows them read-only. */
+/* settings (UI thread). Show on Discord, remote control and its volume limit are per-device settings changed in Cadence
+ * (Settings > Linked devices): linked-devices.md gives a device no call to change them, so the Disc shows them read-only. */
 void cadence_set_report_local(int on);
 enum { CAD_MODE_LIKED = 0, CAD_MODE_EVERYTHING, CAD_MODE_PICKED, CAD_MODE_OFF };
 void cadence_set_sync_mode(int mode, int64_t cap_bytes);
@@ -75,6 +75,9 @@ void cadence_refresh(void);           /* hello + library delta now (a Cadence sc
 /* the card path of a synced song, "" when not on the card (index.tsv, in memory) */
 int  cadence_synced_path(const char *key, char *out, size_t cap);
 int  cadence_key_for_path(const char *path, char *key, size_t cap);   /* synced or stream cache file -> key */
+int  cadence_cover_for_path(const char *track, char *out, size_t cap); /* any thread: 1 = the song's server cover file */
+int  cadence_cover_take_ready(char *track, size_t cap);   /* UI: 1 = a cover asked for above has landed */
+int  cadence_local_cover(const char *path, char *hash, size_t cap);   /* UI: the Disc's own file's sidecar cover hash */
 /* stream downloads: want = the song to fetch now (priority) and the next one */
 void cadence_stream_want(const char *now_key, const char *next_key);
 int  cadence_stream_ready(const char *key, char *path, size_t cap);   /* 1 = whole file on the card */

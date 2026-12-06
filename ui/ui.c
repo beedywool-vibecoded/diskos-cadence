@@ -1730,7 +1730,8 @@ typedef struct {
     int  pos, mode;         /* bounded upcoming-track pre-resolution hints */
     int  online_only;        /* committed-title retry after a local miss */
     receiver_art_key receiver;
-    int  from_net;           /* (result) the picture came from Online Album Art */
+    int  from_net;           /* (result) the picture came from Online Album Art (or Cadence: from_cad too) */
+    int  from_cad;           /* (result) a streamed Cadence song's cover from its server: not tied to Online Album Art */
 } art_req_t;
 
 /* Serializes the two artwork decoders (the live NP worker below + the background cover prewarm) so
@@ -1930,7 +1931,7 @@ static void *art_worker(void *arg)
 
         const char *playing_pins[]={job.track,job.protected_previous};
         artcache_protect(0,playing_pins,2);
-        int rc, from_net = 0;                             /* from_net: the picture came from Online Album Art */
+        int rc, from_net = 0, from_cad = 0;                             /* from_net: the picture came from Online Album Art */
         char fp0[128] = "";                                /* the cover's fingerprint (for the accent's freshness) */
         if(job.is_clear){
             pthread_mutex_lock(&g_art_mu);
@@ -1950,6 +1951,11 @@ static void *art_worker(void *arg)
             if(job.resolution.state == ART_PRESENT)
                 artcache_accent_key(&job.resolution.picture,fp0,sizeof fp0);
             char np[300];
+            /* a Cadence song (streamed or synced) without a picture of its own: its server's cover, kept on the card */
+            if(rc != 0 && rc != -2 && cadence_cover_for_path(job.track, np, sizeof np)){
+                rc = art_make_all_ex_gen(np, job.out, job.tout, job.bout, 1, my_gen);
+                from_net = from_cad = rc == 0;
+            }
             if(rc != 0 && rc != -2 && job.online && netart_have(job.artist, job.album, job.title, np, sizeof np)){
                 if(netart_touch(np)){
                     rc = art_make_all_ex_gen(np, job.out, job.tout, job.bout, 1, my_gen);
@@ -1974,7 +1980,7 @@ static void *art_worker(void *arg)
             }
         }
 
-        job.from_net = from_net;
+        job.from_net = from_net; job.from_cad = from_cad;
         pthread_mutex_lock(&g_art_mu);
         if(g_art_req == my_req){            /* still the latest request -> publish + stop */
             g_art_rc = rc; g_art_result = job; g_art_done_req = my_req;
@@ -2551,7 +2557,8 @@ void ui_art_poll(lv_timer_t *t)
         track_state_t raw, st; ipc_get_state(&raw); playback_display_state(&st, &raw); update_cover_for_path(&st);   /* 15c: the view (a copy of raw while LOCAL) */
     }
     { char got[TRACK_PATH_MAX];                        /* Online Album Art saved a picture: redo that song's cover if it's on */
-      if(netart_take_ready(got, sizeof got) && cfg_get_int("online_art", 0) && strcmp(got, last_path) == 0) ui_art_retry(); }
+      if(netart_take_ready(got, sizeof got) && cfg_get_int("online_art", 0) && strcmp(got, last_path) == 0) ui_art_retry();
+      if(cadence_cover_take_ready(got, sizeof got) && strcmp(got, last_path) == 0) ui_art_retry(); }
     int ready = 0, rc = -1; art_req_t res; unsigned done_req = 0, cur_req = 0;
     pthread_mutex_lock(&g_art_mu);
     if(g_art_ready){
@@ -2573,7 +2580,7 @@ void ui_art_poll(lv_timer_t *t)
     }
     if(strcmp(res.art_key, want_art_key)) return;
     if(res.is_clear)      clear_art_state();/* main already cleared; idempotent */
-    else if(rc == 0 && res.from_net && !cfg_get_int("online_art", 0)){
+    else if(rc == 0 && res.from_net && !res.from_cad && !cfg_get_int("online_art", 0)){
         clear_art_state();                  /* an online picture that landed after the setting was turned off */
     }
     else if(rc == 0){

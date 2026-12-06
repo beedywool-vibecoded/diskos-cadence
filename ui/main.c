@@ -4495,6 +4495,15 @@ static int sender_key_direction(unsigned type, unsigned code, int value){
     if(code == 252 || code == 262 || code == 267) return -1;
     return 0;
 }
+/* The Cadence queue plays one file at a time in Single mode, where the stock player's own next/previous has nowhere to
+ * go: a key gesture set to "track" (Settings, Keys: single, double or long press) moves the Cadence queue instead. */
+static void cadence_track_key(unsigned type, unsigned code, int value){
+    if(type != EV_KEY || value != 1 || !cadence_play_active()) return;
+    const char *k = code == 251 || code == 252 ? "key_single" : code == 266 || code == 267 ? "key_double"
+                  : code == 262 || code == 263 ? "key_long" : NULL;
+    if(!k || cfg_get_int(k, CTL_ACT_VOLUME) != CTL_ACT_TRACK) return;
+    cadence_play_transport(code == 251 || code == 266 || code == 263);
+}
 static int g_key_fd=-1;
 static unsigned g_volume_keys;   /* real volume presses/repeats, independent of player reports */
 /* The Disc's physical play/pause key while beaming (Cast and AirPlay). With the interlock held the stock player ignores the key, so
@@ -4562,6 +4571,7 @@ static int sender_keys(void){
             continue;
         }
         int direction = sender_key_direction(ev[i].type, ev[i].code, ev[i].value);
+        if(!dropped && !fence) cadence_track_key(ev[i].type, ev[i].code, ev[i].value);
         if(dropped || !direction) continue;
         power_note_input();
         g_volume_keys++;

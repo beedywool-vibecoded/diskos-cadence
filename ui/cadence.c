@@ -13,6 +13,8 @@
 #include "cadence_store.h"
 #include "ui_wake.h"
 #include "system.h"
+#include "fwcaps.h"
+#include "version.h"
 #include <mbedtls/sha256.h>
 #include <mbedtls/sha1.h>
 #include <dirent.h>
@@ -61,7 +63,8 @@ static char g_tab[32];
 
 /* net jobs */
 enum { J_LINK_START = 1, J_LINK_POLL = 2, J_ROTATE = 4, J_HELLO = 8, J_LIBRARY = 16, J_SETTINGS = 32, J_PLAYS = 64,
-       J_STATE = 128, J_ACK = 256, J_PREPARE = 512, J_UNLINK = 1024, J_PICKS = 2048 };
+       J_STATE = 128, J_ACK = 256, J_PREPARE = 512, J_UNLINK = 1024, J_PICKS = 2048, J_ART = 4096, J_LCOVER = 8192,
+       J_COVER_UP = 16384 };
 static unsigned g_jobs;                     /* guarded */
 static char g_link_device_code[160];
 static char *g_picks_have; static size_t g_picks_len;   /* sync.picks as Cadence said last: NUL-separated keys */
@@ -77,6 +80,25 @@ typedef struct { char key[CAD_KEY_MAX]; int add; } pick_t;
 static pick_t g_picks[16]; static int g_npicks;
 static int64_t g_next_hello, g_next_plays;
 static int g_plays_fail;
+static int64_t g_caps_free = -1;            /* guarded: the free space the last description said */
+static char g_folder[96] = "Cadence";       /* guarded: settings.sync.folder, where synced music goes on the card */
+static int64_t g_hold_until;                /* guarded: CLOCK_MONOTONIC ms; 429 Retry-After: no REST call before it */
+/* covers on Now Playing: a streamed song's picture from the art endpoint, kept under CADENCE_ART_DIR by its ref */
+#define CADENCE_ART_DIR CADENCE_CACHE_DIR "/art"
+static char g_art_ref[128], g_art_track[512], g_art_ready[512];   /* guarded: wanted ref + its track; the track whose cover landed */
+static char g_art_failed[128];
+/* the Disc's own file playing: its sidecar JPEG cover for Discord (state coverHash, uploaded on coverMissing) */
+typedef struct { char path[512], file[CAD_PATH_MAX], hash[72]; int state; } lcover_t;   /* state 0 none, 1 asked, 2 have, 3 none */
+static lcover_t g_lc;                       /* guarded */
+static char g_cover_missing[72];            /* guarded: what the last state answer asked for */
+static char *g_state_last;                  /* guarded: the last state sent, sent again after a cover upload */
+#define ETAG_FILE CADENCE_MUSIC_DIR "/.cadence/manifest.etag"
+static int64_t file_size(const char *p);
+enum { DL_OK = 0, DL_NET = -1, DL_GONE = -2, DL_CARD = -3, DL_FULL = -4, DL_DIGEST = -5, DL_WAIT = -6, DL_AUTH = -7, DL_STOP = -8 };
+static int card_ready(void);
+static int64_t card_free(void);
+static int download(const char *path, const char *part, const char *expect_sha_hex, int (*cancel)(void *), void *cctx,
+                    int (*progress)(int64_t, int64_t), char *ctype, size_t ccap, int *retry_after, char xrev[96]);
 
 /* mailboxes to the UI thread */
 #define CMD_SLOTS 8
@@ -136,6 +158,15 @@ static int write_file_atomic(const char *path, const char *data, size_t n, int m
     if(!ok || rename(tmp, path)){ unlink(tmp); return -1; }
     return 0;
 }
+/* the ETag of the last complete sync pass, kept on the card (Cadence/.cadence/manifest.etag) so a reboot asks with
+ * If-None-Match instead of diffing the whole manifest again */
+static void etag_load_locked(void){
+    FILE *f = fopen(ETAG_FILE, "r");
+    if(!f) return;
+    char e[100] = "";
+    if(fgets(e, sizeof e, f)){ e[strcspn(e, "\r\n")] = 0; snprintf(g_done_etag, sizeof g_done_etag, "%s", e); }
+    fclose(f);
+}
 static void cfg_save_locked(void){
     char b[1400], q[6][420];
     cad_json_quote(q[0], sizeof q[0], g_cfg.server); cad_json_quote(q[1], sizeof q[1], g_cfg.token);
@@ -184,6 +215,21 @@ static void forget_token_locked(const char *why){
 typedef struct { int64_t gen; } cancel_ctx;
 static atomic_long g_net_gen;               /* bumped by unlink / server change: in-flight requests stop */
 static int cancel_gen(void *ctx){ return ((cancel_ctx *)ctx)->gen != atomic_load(&g_net_gen) || !atomic_load(&g_wifi); }
+/* 429 too_many: every REST call waits Retry-After seconds (30 when absent; a date is turned into seconds by the head
+ * parser), the live stream and the sync pass too. Audio downloads wait their own Retry-After (their own limit). */
+static void hold_for(int secs){
+    if(secs <= 0) secs = 30;
+    if(secs > 3600) secs = 3600;
+    pthread_mutex_lock(&g_mu);
+    int64_t t = cad_mono_ms() + (int64_t)secs * 1000;
+    if(t > g_hold_until) g_hold_until = t;
+    pthread_mutex_unlock(&g_mu);
+    LOG("429: waiting %d s", secs);
+}
+static int64_t hold_left(void){
+    pthread_mutex_lock(&g_mu); int64_t l = g_hold_until - cad_mono_ms(); pthread_mutex_unlock(&g_mu);
+    return l > 0 ? l : 0;
+}
 /* one REST call with the current server and token; the body is collected into buf. Returns CH_* or the status. */
 static int call(const char *method, const char *path, const char *body, char *buf, size_t cap, cad_resp *resp, int with_token){
     cad_url u; char tok[160]; int plain_ok;
@@ -205,6 +251,7 @@ static int call(const char *method, const char *path, const char *body, char *bu
         pthread_mutex_lock(&g_mu);
         cad_clock_sample(&g_clock, srv, rq.t_sent_ms, rq.t_head_ms);
         pthread_mutex_unlock(&g_mu);
+        if(resp->status == 429) hold_for(resp->retry_after);
         return resp->status;
     }
     LOG("%s %s: %s", method, path, cad_http_err(r));
@@ -248,12 +295,22 @@ static const char *net_text(int r){
 }
 
 /* ================================================================ linking */
+/* linked-devices.md 3.6: the description (link/start, POST hello). The Disc's choices are its section 14. */
+#define CAD_CAPS_REV 2   /* bumped when the description changes: the next hello POSTs it once */
 static void caps_body(char *b, size_t cap, const char *extra){
     char name[120]; cad_json_quote(name, sizeof name, "Snowsky Disc");
-    snprintf(b, cap, "{%s\"name\":%s,\"model\":\"FiiO Snowsky Disc\",\"firmware\":\"V2.57\",\"client\":\"diskOS / cadence %d\","
-                     "\"caps\":{\"formats\":[\"mp3\",\"flac\",\"m4a\",\"ogg\",\"opus\"],\"maxRate\":192000,\"maxBits\":24,"
-                     "\"volumeMax\":120,\"remote\":true,\"sync\":true,\"stream\":true,\"artSize\":360}}",
-             extra ? extra : "", name, CAD_CLIENT_VERSION);
+    int fw = fw_os_ver();
+    char firmware[16]; if(fw > 0) snprintf(firmware, sizeof firmware, "V%d.%02d", fw / 100, fw % 100); else firmware[0] = 0;
+    struct statvfs sv; long long total = 0, freeb = 0;
+    if(statvfs(CADENCE_SD_ROOT, &sv) == 0){ total = (long long)sv.f_blocks * sv.f_frsize; freeb = (long long)sv.f_bavail * sv.f_frsize; }
+    char storage[96] = "";
+    if(total > 0) snprintf(storage, sizeof storage, ",\"storage\":{\"total\":%lld,\"free\":%lld}", total, freeb);
+    snprintf(b, cap, "{%s\"name\":%s,\"model\":\"FiiO Snowsky Disc\",\"firmware\":\"%s\",\"client\":\"diskOS %s / cadence %d\","
+                     "\"icon\":\"album\",\"caps\":{\"formats\":[\"mp3\",\"flac\",\"m4a\",\"ogg\",\"opus\"],\"maxRate\":192000,\"maxBits\":24,"
+                     "\"mono\":false,\"artSize\":360,\"playlist\":\"m3u8\",\"folder\":\"Cadence\"%s,\"volumeMax\":120,"
+                     "\"stream\":true,\"sync\":true,\"remote\":true,\"plays\":true,\"presence\":true}}",
+             extra ? extra : "", name, firmware, DISKOS_VERSION, CAD_CLIENT_VERSION, storage);
+    pthread_mutex_lock(&g_mu); g_caps_free = freeb; pthread_mutex_unlock(&g_mu);
 }
 static void link_failed(const char *why){
     pthread_mutex_lock(&g_mu);
@@ -272,16 +329,16 @@ static void link_ok(const char *buf){
     snprintf(g_cfg.account_name, sizeof g_cfg.account_name, "%s", ok.account_name);
     snprintf(g_cfg.account_hash, sizeof g_cfg.account_hash, "%s", ok.account_hash);
     g_cfg.device_id = ok.device_id;
-    snprintf(g_tab, sizeof g_tab, "disc-%d", ok.device_id);
+    snprintf(g_tab, sizeof g_tab, "device-%d", ok.device_id);
     cfg_save_locked();
     g_st.linked = 1; g_st.link_phase = CAD_LINK_DONE; g_st.link_error[0] = 0; g_st.user_code[0] = 0;
     g_jobs &= ~(J_LINK_POLL | J_LINK_START);
     g_jobs |= J_HELLO | J_LIBRARY | J_PLAYS;
-    g_cfg.caps_sent = CAD_CLIENT_VERSION;               /* link/start carried the caps */
+    g_cfg.caps_sent = CAD_CAPS_REV;                     /* link/start carried the description */
     cfg_save_locked();
     pthread_mutex_unlock(&g_mu);
     if(!same){
-        /* another account (disc.md 8): the old account's queued plays are kept aside until the person says */
+        /* another account (linked-devices.md 8): the old account's queued plays are kept aside until the person says */
         if(cad_queue_count(PLAYS_FILE) > 0) rename(PLAYS_FILE, PLAYS_OTHER);
         pthread_mutex_lock(&g_mu); g_st.plays_other = cad_queue_count(PLAYS_OTHER); g_st.plays_queued = 0; pthread_mutex_unlock(&g_mu);
     }
@@ -294,7 +351,7 @@ static void do_link_start(void){
     char body[700], buf[2048]; cad_resp resp;
     caps_body(body, sizeof body, NULL);
     pthread_mutex_lock(&g_mu); g_st.link_phase = CAD_LINK_CHECKING; pthread_mutex_unlock(&g_mu);
-    int st = call("POST", "/api/disc/v1/link/start", body, buf, sizeof buf, &resp, 0);
+    int st = call("POST", "/api/device/v1/link/start", body, buf, sizeof buf, &resp, 0);
     if(st < 0){ link_failed(net_text(st)); return; }
     cad_link_start ls;
     if(st == 404){ link_failed("No Cadence server at this address."); return; }
@@ -323,7 +380,7 @@ static void do_link_poll(void){
     g_link_next_poll = cad_mono_ms() + g_link_interval * 1000;
     pthread_mutex_unlock(&g_mu);
     snprintf(body, sizeof body, "{\"deviceCode\":%s}", dc);
-    int st = call("POST", "/api/disc/v1/link/poll", body, buf, sizeof buf, &resp, 0);
+    int st = call("POST", "/api/device/v1/link/poll", body, buf, sizeof buf, &resp, 0);
     if(st < 0) return;                                 /* try again at the next interval */
     if(st == 200){ link_ok(buf); return; }
     char code[48], detail[160]; cad_parse_error(buf, strlen(buf), code, sizeof code, detail, sizeof detail);
@@ -335,7 +392,7 @@ static void do_link_poll(void){
 }
 static void do_unlink(void){
     char buf[512]; cad_resp resp;
-    int st = call("DELETE", "/api/disc/v1/self", NULL, buf, sizeof buf, &resp, 1);
+    int st = call("DELETE", "/api/device/v1/self", NULL, buf, sizeof buf, &resp, 1);
     LOG("unlink: %d", st);
 }
 
@@ -357,10 +414,14 @@ static void do_hello(void){
     char *buf = malloc(16384); cad_resp resp;
     if(!buf) return;
     int post;
-    pthread_mutex_lock(&g_mu); post = g_cfg.caps_sent < CAD_CLIENT_VERSION; pthread_mutex_unlock(&g_mu);
-    char body[700];
-    if(post) caps_body(body, sizeof body, NULL);       /* after a diskOS update: refresh caps, firmware, client */
-    int st = call(post ? "POST" : "GET", "/api/disc/v1/hello", post ? body : NULL, buf, 16384, &resp, 1);
+    /* POST the description after a diskOS update, and when the card's free space moved by 1 GB or more (3.5) */
+    int64_t fr = card_free();
+    pthread_mutex_lock(&g_mu);
+    post = g_cfg.caps_sent < CAD_CAPS_REV || (fr >= 0 && (g_caps_free < 0 || llabs((long long)(fr - g_caps_free)) >= 1000000000LL));
+    pthread_mutex_unlock(&g_mu);
+    char body[900];
+    if(post) caps_body(body, sizeof body, NULL);
+    int st = call(post ? "POST" : "GET", "/api/device/v1/hello", post ? body : NULL, buf, 16384, &resp, 1);
     if(st < 0){ set_online(0); free(buf); return; }
     if(common_status(st, buf)){ free(buf); return; }
     cad_hello h;
@@ -372,13 +433,14 @@ static void do_hello(void){
     char cur[64] = "";
     cst_meta_get("cursor", cur, sizeof cur);
     pthread_mutex_lock(&g_mu);
-    if(post) g_cfg.caps_sent = CAD_CLIENT_VERSION;
+    if(post) g_cfg.caps_sent = CAD_CAPS_REV;
+    snprintf(g_folder, sizeof g_folder, "%s", h.sync_folder);
     g_st.online = 1;
     if(h.device_id) g_cfg.device_id = h.device_id;
     if(h.device_name[0]) snprintf(g_cfg.device_name, sizeof g_cfg.device_name, "%s", h.device_name);
     if(h.account_name[0]) snprintf(g_cfg.account_name, sizeof g_cfg.account_name, "%s", h.account_name);
     if(h.account_hash[0]) snprintf(g_cfg.account_hash, sizeof g_cfg.account_hash, "%s", h.account_hash);
-    snprintf(g_tab, sizeof g_tab, "disc-%d", g_cfg.device_id);
+    snprintf(g_tab, sizeof g_tab, "device-%d", g_cfg.device_id);
     g_cfg.discord_show = h.discord_show;
     g_st.discord_linked = h.discord_linked;
     g_cfg.remote_on = h.remote_enabled;
@@ -391,6 +453,7 @@ static void do_hello(void){
     g_keep_free = h.sync_keep_free > 0 ? h.sync_keep_free : 0;
     free(g_picks_have); g_picks_have = picks.buf; g_picks_len = picks.len;
     snprintf(g_manifest_etag, sizeof g_manifest_etag, "%s", h.manifest_etag);
+    if(!g_done_etag[0]) etag_load_locked();
     /* the manifest moved since the last complete pass: a pass is due (it still waits for its conditions) */
     if(h.manifest_etag[0] && strcmp(h.manifest_etag, g_done_etag)) g_sync_req = 1;
     if(h.rotate) g_jobs |= J_ROTATE;
@@ -403,10 +466,10 @@ static void do_hello(void){
 /* a new token is written (tmp + fsync + rename) before it is used; the old one keeps working 10 minutes */
 static void do_rotate(void){
     char buf[1024]; cad_resp resp;
-    int st = call("POST", "/api/disc/v1/token/rotate", "{}", buf, sizeof buf, &resp, 1);
+    int st = call("POST", "/api/device/v1/token/rotate", "{}", buf, sizeof buf, &resp, 1);
     if(st < 0 || common_status(st, buf) || st != 200) return;
     char tok[160];
-    if(!cad_json_str(buf, strlen(buf), "token", tok, sizeof tok) || strncmp(tok, "dk_", 3)) return;
+    if(!cad_json_str(buf, strlen(buf), "token", tok, sizeof tok) || strncmp(tok, "ld_", 3)) return;
     for(const char *c = tok; *c; c++) if((unsigned char)*c <= 32 || (unsigned char)*c >= 127) return;
     pthread_mutex_lock(&g_mu);
     snprintf(g_cfg.token, sizeof g_cfg.token, "%s", tok);
@@ -445,7 +508,7 @@ static int lib_line(void *ctx, char *line, size_t n, int truncated){
     if(cst_apply(&r)) c->failed++; else c->applied++;
     return 0;
 }
-/* playlist members (disc.md 4.4): fetched for each playlist whose rev moved */
+/* playlist members (linked-devices.md 4.4): fetched for each playlist whose rev moved */
 typedef struct { keyacc keys; int n; } list_ctx;
 static int list_line(void *ctx, char *line, size_t n, int truncated){
     list_ctx *c = ctx; cad_rec r;
@@ -463,7 +526,7 @@ static void do_lists(void){
     for(int i = 0; i < n; i++){
         char enc[CAD_KEY_MAX * 3], path[CAD_KEY_MAX * 3 + 40];
         cad_urlenc(keys[i], enc, sizeof enc);
-        snprintf(path, sizeof path, "/api/disc/v1/lists/%s", enc);
+        snprintf(path, sizeof path, "/api/device/v1/lists/%s", enc);
         cad_url u; char tok[160];
         if(!target(&u, tok)) break;
         list_ctx lc; memset(&lc, 0, sizeof lc);
@@ -491,7 +554,7 @@ static void do_library(void){
         char cur[64] = "", path[200], enc[140];
         cst_meta_get("cursor", cur, sizeof cur);
         cad_urlenc(cur, enc, sizeof enc);
-        snprintf(path, sizeof path, "/api/disc/v1/library/changes?cursor=%s&limit=500", enc);
+        snprintf(path, sizeof path, "/api/device/v1/library/changes?cursor=%s&limit=500", enc);
         cad_url u; char tok[160];
         if(!target(&u, tok)) break;
         membuf m = {0};
@@ -543,7 +606,7 @@ static void do_settings(void){
     pthread_mutex_unlock(&g_mu);
     static const char *const M[] = { "liked", "everything", "picks", "off" };
     snprintf(body, sizeof body, "{\"sync\":{\"mode\":\"%s\",\"capBytes\":%lld}}", M[mode & 3], (long long)cap);
-    int st = call("PUT", "/api/disc/v1/sync/settings", body, buf, sizeof buf, &resp, 1);
+    int st = call("PUT", "/api/device/v1/sync/settings", body, buf, sizeof buf, &resp, 1);
     if(st < 0){ pthread_mutex_lock(&g_mu); g_jobs |= J_SETTINGS; pthread_mutex_unlock(&g_mu); return; }   /* retried later */
     if(common_status(st, buf)) return;
     if(st == 200){ pthread_mutex_lock(&g_mu); g_jobs |= J_HELLO; g_sync_req = 1; pthread_mutex_unlock(&g_mu); wake(); }
@@ -567,7 +630,7 @@ static void do_picks(void){
     g_npicks = 0;
     pthread_mutex_unlock(&g_mu);
     if(!any) return;
-    int st = call("POST", "/api/disc/v1/sync/picks", body, buf, sizeof buf, &resp, 1);
+    int st = call("POST", "/api/device/v1/sync/picks", body, buf, sizeof buf, &resp, 1);
     if(st >= 0 && !common_status(st, buf) && st == 200){ pthread_mutex_lock(&g_mu); g_sync_req = 1; g_jobs |= J_HELLO; pthread_mutex_unlock(&g_mu); wake(); }
 }
 static void do_plays(void){
@@ -590,7 +653,7 @@ static void do_plays(void){
         if(!n){ cad_queue_pop(PLAYS_FILE, used); continue; }   /* only bad lines: drop them */
         if(len < 0) break;
         cad_resp resp;
-        int st = call("POST", "/api/disc/v1/plays", body, buf, sizeof buf, &resp, 1);
+        int st = call("POST", "/api/device/v1/plays", body, buf, sizeof buf, &resp, 1);
         if(st < 0){ g_plays_fail++; break; }
         if(common_status(st, buf)) break;
         if(st == 413 && batch > 1) continue;
@@ -610,11 +673,153 @@ static void do_state(void){
     pthread_mutex_unlock(&g_mu);
     if(!js) return;
     char buf[1024]; cad_resp resp;
-    int st = call("POST", "/api/disc/v1/state", js, buf, sizeof buf, &resp, 1);
+    int st = call("POST", "/api/device/v1/state", js, buf, sizeof buf, &resp, 1);
     if(st == 409){
         /* live_closed: dropped; the state goes again once the stream is back (live hello) */
     } else if(st >= 0) common_status(st, buf);
-    free(js);
+    char miss[72] = "";
+    if(st == 200) cad_json_str(buf, strlen(buf), "coverMissing", miss, sizeof miss);
+    pthread_mutex_lock(&g_mu);
+    free(g_state_last); g_state_last = js;
+    if(miss[0] && strcmp(miss, g_cover_missing)){   /* once per picture: a refused upload is not retried in a loop */
+        snprintf(g_cover_missing, sizeof g_cover_missing, "%s", miss);
+        g_jobs |= J_COVER_UP;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+/* 7.4: the Disc's own song's cover, asked for by a state answer: the raw JPEG, then the same state again */
+static void do_cover_up(void){
+    char file[CAD_PATH_MAX] = "";
+    pthread_mutex_lock(&g_mu);
+    if(g_lc.state == 2 && !strcmp(g_lc.hash, g_cover_missing)) snprintf(file, sizeof file, "%s", g_lc.file);
+    pthread_mutex_unlock(&g_mu);
+    if(!file[0]) return;
+    unsigned char *img = malloc(256 * 1024);
+    FILE *f = img ? fopen(file, "rb") : NULL;
+    size_t n = f ? fread(img, 1, 256 * 1024, f) : 0;
+    int extra = f ? fgetc(f) != EOF : 1;
+    if(f) fclose(f);
+    if(!n || extra){ free(img); return; }
+    cad_url u; char tok[160];
+    if(!target(&u, tok)){ free(img); return; }
+    char buf[512]; cad_resp resp;
+    cancel_ctx cc = { atomic_load(&g_net_gen) };
+    cad_req rq; memset(&rq, 0, sizeof rq);
+    rq.url = &u; rq.method = "POST"; rq.path = "/api/device/v1/cover"; rq.token = tok;
+    rq.body = img; rq.body_len = n; rq.ctype = "image/jpeg";
+    rq.buf = buf; rq.cap = sizeof buf; rq.cancel = cancel_gen; rq.cctx = &cc;
+    int r = cad_http_do(&rq, &resp);
+    free(img);
+    LOG("cover upload: %s, status %d", cad_http_err(r), r == CH_OK ? resp.status : 0);
+    if(r != CH_OK || resp.status != 200){ if(r == CH_OK && resp.status == 429) hold_for(resp.retry_after); return; }
+    pthread_mutex_lock(&g_mu);
+    if(g_state_last && !g_state_json){ g_state_json = g_state_last; g_state_last = NULL; g_jobs |= J_STATE; }
+    pthread_mutex_unlock(&g_mu);
+    wake();
+}
+/* a streamed song's cover (4.3) into CADENCE_ART_DIR/<sha1 of the ref>.jpg; the art worker (ui.c) uses it when the
+ * file carries no picture of its own */
+static void art_file(const char *ref, char *out, size_t cap){ char h[41]; sha1_hex(ref, h); snprintf(out, cap, "%s/%s.jpg", CADENCE_ART_DIR, h); }
+static void do_art(void){
+    char ref[128], track[512];
+    pthread_mutex_lock(&g_mu);
+    snprintf(ref, sizeof ref, "%s", g_art_ref); snprintf(track, sizeof track, "%s", g_art_track);
+    pthread_mutex_unlock(&g_mu);
+    if(!ref[0] || !card_ready()) return;
+    char file[CAD_PATH_MAX], part[CAD_PATH_MAX + 8], enc[300], path[400];
+    art_file(ref, file, sizeof file);
+    if(file_size(file) > 0) goto ready;
+    if(!sd_write_begin()) return;
+    mkdirs(CADENCE_ART_DIR, 1);
+    sd_write_end();
+    snprintf(part, sizeof part, "%s.part", file);
+    cad_urlenc(ref, enc, sizeof enc);
+    snprintf(path, sizeof path, "/api/device/v1/art/%s?s=360", enc);
+    int ra, r = download(path, part, NULL, cancel_gen, &(cancel_ctx){ atomic_load(&g_net_gen) }, NULL, NULL, 0, &ra, NULL);
+    if(r != DL_OK || !sd_write_begin()){
+        unlink(part);
+        LOG("cover of %s: not fetched (%d)", ref, r);
+        pthread_mutex_lock(&g_mu); snprintf(g_art_failed, sizeof g_art_failed, "%s", ref); pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    int ok = rename(part, file) == 0;
+    sd_write_end();
+    if(!ok){ unlink(part); return; }
+ready:
+    pthread_mutex_lock(&g_mu);
+    snprintf(g_art_ready, sizeof g_art_ready, "%s", track);
+    pthread_mutex_unlock(&g_mu);
+    ui_notify(UI_WAKE_CADENCE);
+}
+/* the cover of a Cadence song playing from the stream cache or the card: 1 = a picture file in out (any thread). When it
+ * is not here yet the net worker fetches it, and cadence_cover_take_ready() says so later. */
+int cadence_cover_for_path(const char *track, char *out, size_t cap){
+    char key[CAD_KEY_MAX];
+    if(!track || !cadence_key_for_path(track, key, sizeof key)) return 0;
+    cst_song so;
+    if(!cst_song_get(key, &so) || !so.art[0]) return 0;
+    art_file(so.art, out, cap);
+    if(file_size(out) > 0) return 1;
+    pthread_mutex_lock(&g_mu);
+    if(strcmp(g_art_failed, so.art) && (strcmp(g_art_ref, so.art) || strcmp(g_art_track, track))){
+        snprintf(g_art_ref, sizeof g_art_ref, "%s", so.art); snprintf(g_art_track, sizeof g_art_track, "%s", track);
+        g_jobs |= J_ART;
+    }
+    pthread_mutex_unlock(&g_mu);
+    wake();
+    return 0;
+}
+int cadence_cover_take_ready(char *track, size_t cap){
+    pthread_mutex_lock(&g_mu);
+    int r = g_art_ready[0] != 0;
+    if(r){ snprintf(track, cap, "%s", g_art_ready); g_art_ready[0] = 0; }
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+/* the Disc's own song: a JPEG beside it (cover.jpg, folder.jpg...) of at most 256 KB is its cover for Discord */
+static void do_lcover(void){
+    char path[512];
+    pthread_mutex_lock(&g_mu); snprintf(path, sizeof path, "%s", g_lc.path); pthread_mutex_unlock(&g_mu);
+    if(!path[0]) return;
+    static const char *const N[] = { "cover.jpg", "folder.jpg", "front.jpg", "album.jpg", "Cover.jpg", "Folder.jpg", "Front.jpg",
+                                     "Album.jpg", "AlbumArt.jpg", "cover.jpeg", "folder.jpeg", "COVER.JPG", "FOLDER.JPG" };
+    char dir[512]; snprintf(dir, sizeof dir, "%s", path);
+    char *sl = strrchr(dir, '/'); if(sl) *sl = 0;
+    char file[CAD_PATH_MAX] = "", hex[72] = "";
+    for(unsigned i = 0; i < sizeof N / sizeof N[0] && !hex[0]; i++){
+        char f[CAD_PATH_MAX]; snprintf(f, sizeof f, "%s/%s", dir, N[i]);
+        int64_t sz = file_size(f);
+        if(sz < 4 || sz > 256 * 1024) continue;
+        unsigned char *b = malloc((size_t)sz); FILE *fp = b ? fopen(f, "rb") : NULL;
+        size_t n = fp ? fread(b, 1, (size_t)sz, fp) : 0;
+        if(fp) fclose(fp);
+        if(n == (size_t)sz && b[0] == 0xFF && b[1] == 0xD8){
+            unsigned char d[32]; mbedtls_sha256(b, n, d, 0); cad_hex(d, 32, hex);
+            snprintf(file, sizeof file, "%s", f);
+        }
+        free(b);
+    }
+    pthread_mutex_lock(&g_mu);
+    if(!strcmp(g_lc.path, path)){
+        g_lc.state = hex[0] ? 2 : 3;
+        snprintf(g_lc.hash, sizeof g_lc.hash, "%s", hex); snprintf(g_lc.file, sizeof g_lc.file, "%s", file);
+    }
+    pthread_mutex_unlock(&g_mu);
+    if(hex[0]) ui_notify(UI_WAKE_CADENCE);
+}
+/* UI thread: the coverHash for the Disc's own file at path (1 = in hash), worked out once per file by the net worker */
+int cadence_local_cover(const char *path, char *hash, size_t cap){
+    int r = 0;
+    pthread_mutex_lock(&g_mu);
+    if(strcmp(g_lc.path, path)){
+        memset(&g_lc, 0, sizeof g_lc);
+        snprintf(g_lc.path, sizeof g_lc.path, "%s", path);
+        g_lc.state = 1; g_jobs |= J_LCOVER;
+    } else if(g_lc.state == 2){ snprintf(hash, cap, "%s", g_lc.hash); r = 1; }
+    int asked = g_lc.state == 1;
+    pthread_mutex_unlock(&g_mu);
+    if(asked) wake();
+    return r;
 }
 static void do_acks(void){
     ack_t a[8]; int n;
@@ -624,7 +829,7 @@ static void do_acks(void){
         cad_json_quote(id, sizeof id, a[i].id);
         if(a[i].code[0]){ cad_json_quote(code, sizeof code, a[i].code); snprintf(body, sizeof body, "{\"id\":%s,\"ok\":%s,\"code\":%s}", id, a[i].ok ? "true" : "false", code); }
         else snprintf(body, sizeof body, "{\"id\":%s,\"ok\":%s}", id, a[i].ok ? "true" : "false");
-        call("POST", "/api/disc/v1/ack", body, buf, sizeof buf, &resp, 1);
+        call("POST", "/api/device/v1/ack", body, buf, sizeof buf, &resp, 1);
     }
 }
 static void do_prepare(void){
@@ -635,7 +840,7 @@ static void do_prepare(void){
     o += (size_t)snprintf(body, sizeof body, "{\"keys\":[");
     for(int i = 0; i < n; i++){ char q[700]; cad_json_quote(q, sizeof q, keys[i]); o += (size_t)snprintf(body + o, sizeof body - o, "%s%s", i ? "," : "", q); }
     snprintf(body + o, sizeof body - o, "],\"profile\":\"stream\"}");
-    call("POST", "/api/disc/v1/songs/prepare", body, buf, sizeof buf, &resp, 1);
+    call("POST", "/api/device/v1/songs/prepare", body, buf, sizeof buf, &resp, 1);
 }
 static void *net_worker(void *arg){
     (void)arg;
@@ -651,7 +856,7 @@ static void *net_worker(void *arg){
         was_wifi = wifi;
         if(linked && now >= g_next_hello){ g_jobs |= J_HELLO; }
         if(linked && now >= g_next_plays){ g_jobs |= J_PLAYS; }
-        unsigned jobs = wifi ? g_jobs : 0;
+        unsigned jobs = wifi && g_hold_until <= now ? g_jobs : 0;   /* a 429 holds every job until Retry-After */
         /* take the one-shot jobs; LINK_POLL stays until the link ends */
         g_jobs &= ~(jobs & ~J_LINK_POLL);
         pthread_mutex_unlock(&g_mu);
@@ -667,6 +872,9 @@ static void *net_worker(void *arg){
         if(jobs & J_ACK) do_acks();
         if(jobs & J_STATE) do_state();
         if(jobs & J_PREPARE) do_prepare();
+        if(jobs & J_COVER_UP) do_cover_up();
+        if(jobs & J_ART) do_art();
+        if(jobs & J_LCOVER) do_lcover();
         pthread_mutex_lock(&g_mu); unsigned lib = g_jobs & J_LIBRARY; g_jobs &= ~J_LIBRARY; pthread_mutex_unlock(&g_mu);
         if((jobs | lib) & J_LIBRARY) do_library();
         if(jobs & J_PLAYS){
@@ -743,7 +951,7 @@ static void *live_worker(void *arg){
         if(cad_sse_init(&sse, 64 * 1024, live_event, NULL)){ sleep(5); continue; }
         cancel_ctx cc = { atomic_load(&g_net_gen) };
         cad_req rq; memset(&rq, 0, sizeof rq);
-        rq.url = &u; rq.method = "GET"; rq.path = "/api/disc/v1/live"; rq.token = tok;
+        rq.url = &u; rq.method = "GET"; rq.path = "/api/device/v1/live"; rq.token = tok;
         rq.headers = "Accept: text/event-stream\r\nCache-Control: no-cache\r\n";
         rq.sink = live_sink; rq.sctx = &sse; rq.on_head = live_head; rq.cancel = live_cancel; rq.cctx = &cc;
         rq.idle_ms = 60000;                            /* the server pings every 25 s: 60 s of silence is a dead stream */
@@ -756,9 +964,11 @@ static void *live_worker(void *arg){
         if(was_up) ui_notify(UI_WAKE_CADENCE);
         if(resp.status == 401){ common_status(401, ""); continue; }
         if(resp.status == 403 || resp.status == 404){ fails = 8; }
+        if(resp.status == 429) hold_for(resp.retry_after);
         LOG("live ended: %s, status %d", cad_http_err(r), resp.status);
         if(cad_mono_ms() - t0 > 120000) fails = 0;     /* it ran a while: a fresh drop, start the backoff again */
         int64_t wait = 1000 + cad_backoff_ms(fails++, 1000, 60000, (double)rand() / RAND_MAX);
+        if(hold_left() > wait) wait = hold_left();
         for(int64_t end = cad_mono_ms() + wait; cad_mono_ms() < end && !live_cancel(&cc); ) usleep(200000);
     }
     return NULL;
@@ -795,7 +1005,7 @@ int cadence_key_for_path(const char *path, char *key, size_t cap){
     if(strncmp(path, CADENCE_SD_ROOT "/", rl + 1)) return 0;
     const char *rel = path + rl + 1;
     pthread_mutex_lock(&g_mu);
-    if(!strncmp(rel, "Cadence/", 8)){
+    if(strncmp(rel, ".diskos/", 8)){                /* synced music, in sync.folder or a folder it had before */
         index_load_locked();
         int i = cad_index_find_path(&g_ix, rel);
         if(i >= 0) snprintf(key, cap, "%s", g_ix.e[i].key);
@@ -855,7 +1065,6 @@ static int hash_existing(dl_ctx *d){
     free(b);
     return lseek(d->fd, 0, SEEK_END) == d->written ? 0 : -1;
 }
-enum { DL_OK = 0, DL_NET = -1, DL_GONE = -2, DL_CARD = -3, DL_FULL = -4, DL_DIGEST = -5, DL_WAIT = -6, DL_AUTH = -7, DL_STOP = -8 };
 /* GET path into part; on success *ctype / digest checked. etag_file keeps the ETag for If-Range. */
 static int download(const char *path, const char *part, const char *expect_sha_hex, int (*cancel)(void *), void *cctx,
                     int (*progress)(int64_t, int64_t), char *ctype, size_t ccap, int *retry_after, char xrev[96]){
@@ -1050,7 +1259,7 @@ static void *dl_worker(void *arg){
         sd_write_end();
         snprintf(part, sizeof part, "%s/%s.part", CADENCE_STREAM_DIR, hex);
         cad_urlenc(key, enc, sizeof enc);
-        snprintf(path, sizeof path, "/api/disc/v1/songs/%s/audio?profile=%s", enc, profile);
+        snprintf(path, sizeof path, "/api/device/v1/songs/%s/audio?profile=%s", enc, profile);
         int ra = 2, r = DL_NET;
         int64_t t0 = cad_mono_ms();
         for(int tries = 0; tries < 3; tries++){
@@ -1097,7 +1306,7 @@ static void *dl_worker(void *arg){
     return NULL;
 }
 
-/* ================================================================ sync (disc.md 6) */
+/* ================================================================ sync (linked-devices.md 6) */
 typedef struct { char path[CAD_PATH_MAX], art[128]; } mcover;
 typedef struct { char key[CAD_KEY_MAX], name[CAD_TXT], path[CAD_PATH_MAX]; } mplaylist;
 typedef struct {
@@ -1106,7 +1315,7 @@ typedef struct {
     mcover *covers; int ncovers, ccap;
     mplaylist *pls; int npls, pcap;
     int complete, bad, off;
-    char etag[96];
+    char etag[96], folder[96];   /* folder: sync.folder, from hello, then the head's */
 } manifest;
 static void manifest_free(manifest *m){
     free(m->files);
@@ -1121,9 +1330,12 @@ static int manifest_line(void *ctx, char *line, size_t n, int truncated){
     cad_rec r;
     if(!cad_parse_record(line, n, &r)) return 0;
     switch(r.t){
-    case CR_HEAD: snprintf(m->etag, sizeof m->etag, "%s", r.etag); m->off = !strcmp(r.mode, "off"); break;
+    case CR_HEAD:
+        snprintf(m->etag, sizeof m->etag, "%s", r.etag); m->off = !strcmp(r.mode, "off");
+        if(r.folder[0] && cad_folder_ok(r.folder)) snprintf(m->folder, sizeof m->folder, "%s", r.folder);
+        break;
     case CR_FILE:
-        if(!r.key[0] || !r.rev[0] || !cad_path_ok(r.path) || r.size > 4294967295LL){ m->bad++; break; }   /* never a path outside Cadence/ */
+        if(!r.key[0] || !r.rev[0] || !cad_path_in(r.path, m->folder) || r.size > 4294967295LL){ m->bad++; break; }   /* never a path outside F/ */
         if(m->nfiles >= SYNC_FILES_MAX){ m->bad++; break; }
         GROW(m->files, m->nfiles, m->cap, 256);
         { cad_mfile *f = &m->files[m->nfiles++]; memset(f, 0, sizeof *f);
@@ -1137,14 +1349,14 @@ static int manifest_line(void *ctx, char *line, size_t n, int truncated){
         if(m->keep[m->nkeep]) m->nkeep++;
         break;
     case CR_COVER:
-        if(!cad_path_ok(r.path) || !r.art[0]) break;
+        if(!cad_path_in(r.path, m->folder) || !r.art[0]) break;
         GROW(m->covers, m->ncovers, m->ccap, 32);
         snprintf(m->covers[m->ncovers].path, sizeof m->covers[0].path, "%s", r.path);
         snprintf(m->covers[m->ncovers].art, sizeof m->covers[0].art, "%s", r.art);
         m->ncovers++;
         break;
     case CR_PLAYLIST:
-        if(!r.key[0] || !cad_path_ok(r.path)) break;
+        if(!r.key[0] || !cad_path_in(r.path, m->folder)) break;
         GROW(m->pls, m->npls, m->pcap, 8);
         snprintf(m->pls[m->npls].key, sizeof m->pls[0].key, "%s", r.key);
         snprintf(m->pls[m->npls].name, sizeof m->pls[0].name, "%s", r.name[0] ? r.name : r.key);
@@ -1180,19 +1392,21 @@ static int64_t idx_have_size(void *ctx, const char *rel){
     char p[CAD_PATH_MAX + 32]; snprintf(p, sizeof p, "%s/%s", CADENCE_SD_ROOT, rel);
     return file_size(p);
 }
-/* rmdir empty folders from rel's folder up to Cadence/ */
+/* rmdir empty folders from rel's folder up to sync.folder (or the top folder of a path from an older folder) */
 static void prune_dirs(const char *rel){
     char p[CAD_PATH_MAX + 32]; snprintf(p, sizeof p, "%s/%s", CADENCE_SD_ROOT, rel);
+    char top[96]; pthread_mutex_lock(&g_mu); snprintf(top, sizeof top, "%s", g_folder); pthread_mutex_unlock(&g_mu);
+    if(strncasecmp(rel, top, strlen(top)) || rel[strlen(top)] != '/') snprintf(top, sizeof top, "%.*s", (int)strcspn(rel, "/"), rel);
     for(;;){
         char *s = strrchr(p, '/');
         if(!s) break;
         *s = 0;
-        if(strlen(p) <= strlen(CADENCE_MUSIC_DIR)) break;
+        if(strlen(p) <= strlen(CADENCE_SD_ROOT) + 1 + strlen(top)) break;
         if(rmdir(p)) break;
     }
 }
 static int charging_now(void){ long cur = 0; int rep = -1; return power_charging(&cur, &rep) == 1; }
-/* disc.md 6.6: charging, or battery >= 40 % and the pass needs < 500 MB; stop at 20 % */
+/* linked-devices.md 6.6: charging, or battery >= 40 % and the pass needs < 500 MB; stop at 20 % */
 static int battery_ok(int64_t need, int running){
     if(charging_now()) return 1;
     int b = sys_read_battery(&SYS_DEV_PATHS);
@@ -1206,7 +1420,7 @@ static void fetch_playlists(const manifest *m, char **pending, size_t *plen, siz
         const mplaylist *p = &m->pls[i];
         char enc[CAD_KEY_MAX * 3], path[CAD_KEY_MAX * 3 + 48];
         cad_urlenc(p->key, enc, sizeof enc);
-        snprintf(path, sizeof path, "/api/disc/v1/sync/playlists/%s", enc);
+        snprintf(path, sizeof path, "/api/device/v1/sync/playlists/%s", enc);
         cad_url u; char tok[160];
         if(!target(&u, tok)) return;
         membuf mb = {0};
@@ -1216,7 +1430,7 @@ static void fetch_playlists(const manifest *m, char **pending, size_t *plen, siz
         if(cad_http_do(&rq, &resp) != CH_OK || resp.status != 200 || !mb.buf){ free(mb.buf); continue; }
         char full[CAD_PATH_MAX + 32]; snprintf(full, sizeof full, "%s/%s", CADENCE_SD_ROOT, p->path);
         if(sd_write_begin()){ mkdirs(full, 0); write_file_atomic(full, mb.buf, mb.len, 0644); sd_write_end(); }
-        /* the song.db list: name \t absolute path ... (paths are relative to Cadence/Playlists/) */
+        /* the song.db list: name \t absolute path ... (paths are relative to F/Playlists/) */
         size_t need = strlen(p->name) + 2 + mb.len * 2 + 64;
         if(*plen + need > *pcap){
             size_t nc = *pcap ? *pcap : 4096;
@@ -1230,8 +1444,8 @@ static void fetch_playlists(const manifest *m, char **pending, size_t *plen, siz
             if(line[0] == '#' || !line[0]) continue;
             const char *rel = line;
             if(!strncmp(rel, "../", 3)) rel += 3;
-            char chk[CAD_PATH_MAX + 16]; snprintf(chk, sizeof chk, "Cadence/%s", rel);
-            if(!cad_path_ok(chk)) continue;
+            char chk[CAD_PATH_MAX + 16]; snprintf(chk, sizeof chk, "%s/%s", m->folder, rel);
+            if(!cad_path_in(chk, m->folder)) continue;
             o += sprintf(o, "\t%s/%s", CADENCE_SD_ROOT, chk);
         }
         *o++ = '\n';
@@ -1248,7 +1462,7 @@ static void prune_playlists(const manifest *m){
         char line[CAD_PATH_MAX + 4];
         while(fgets(line, sizeof line, f)){
             line[strcspn(line, "\r\n")] = 0;
-            if(!line[0] || !cad_path_ok(line) || strncmp(line, "Cadence/Playlists/", 18)) continue;
+            if(!line[0] || !cad_path_safe(line) || !strstr(line, "/Playlists/")) continue;   /* written by this Disc, any folder */
             int keep = 0;
             for(int i = 0; i < m->npls && !keep; i++) keep = !strcmp(m->pls[i].path, line);
             if(keep) continue;
@@ -1269,7 +1483,7 @@ static void sync_report(const char *state, int have, int total, int64_t bytes, c
     if(!body) return;
     snprintf(body, 24 * 1024, "{\"state\":\"%s\",\"have\":%d,\"total\":%d,\"bytes\":%lld,\"free\":%lld,\"failed\":%s}",
              state, have, total, (long long)bytes, (long long)card_free(), fail_json);
-    call("POST", "/api/disc/v1/sync/report", body, buf, sizeof buf, &resp, 1);
+    call("POST", "/api/device/v1/sync/report", body, buf, sizeof buf, &resp, 1);
     free(body);
 }
 static void fail_add(char *fj, size_t cap, size_t *o, int *count, const char *key, const char *code){
@@ -1291,6 +1505,7 @@ static int sync_pass(void){
     cad_index ix = g_ix; g_ix.e = NULL; g_ix.n = g_ix.cap = 0; g_ix_loaded = 0;   /* this pass owns the index now */
     char acct[24]; snprintf(acct, sizeof acct, "%s", g_cfg.account_hash);
     char server[160]; snprintf(server, sizeof server, "%s", g_url.host);
+    if(!g_done_etag[0]) etag_load_locked();
     char done_etag[96]; snprintf(done_etag, sizeof done_etag, "%s", g_done_etag);
     int adopt = g_sync_adopt; g_sync_adopt = 0;
     g_st.sync_done = g_st.sync_total = g_st.sync_failed = 0; g_st.sync_bytes_done = g_st.sync_bytes_total = 0;
@@ -1313,10 +1528,11 @@ static int sync_pass(void){
     snprintf(ix.server, sizeof ix.server, "%s", server);
     sync_status(CAD_SYNC_RUNNING, "Checking what to keep.");
     manifest m; memset(&m, 0, sizeof m);
+    pthread_mutex_lock(&g_mu); snprintf(m.folder, sizeof m.folder, "%s", g_folder); pthread_mutex_unlock(&g_mu);
     cad_lines l;
     if(cad_lines_init(&l, 8192, manifest_line, &m)){ GIVE_BACK(); sync_status(CAD_SYNC_FAILED, "Out of memory."); return 0; }
     char path[200], hdr[160] = "";
-    snprintf(path, sizeof path, "/api/disc/v1/sync/manifest?free=%lld&have=%lld", (long long)card_free(), (long long)have_bytes);
+    snprintf(path, sizeof path, "/api/device/v1/sync/manifest?free=%lld&have=%lld", (long long)card_free(), (long long)have_bytes);
     if(done_etag[0]) snprintf(hdr, sizeof hdr, "If-None-Match: %s\r\n", done_etag);
     cad_url u; char tok[160];
     if(!target(&u, tok)){ cad_lines_free(&l); GIVE_BACK(); sync_status(CAD_SYNC_FAILED, "Can't reach Cadence."); return 0; }
@@ -1334,6 +1550,14 @@ static int sync_pass(void){
         sync_status(CAD_SYNC_DONE, "Up to date.");
         return 0;
     }
+    if(r == CH_OK && resp.status == 429){
+        /* too_many: the pass comes back once Retry-After is over (the worker waits on the hold) */
+        manifest_free(&m); GIVE_BACK();
+        hold_for(resp.retry_after);
+        pthread_mutex_lock(&g_mu); g_sync_req = 1; pthread_mutex_unlock(&g_mu);
+        sync_status(CAD_SYNC_IDLE, "Cadence is busy, sync tries again soon.");
+        return 0;
+    }
     if(r != CH_OK || resp.status != 200){
         if(resp.status == 401) common_status(401, "");
         manifest_free(&m); GIVE_BACK();
@@ -1342,7 +1566,7 @@ static int sync_pass(void){
     }
     if(!m.etag[0]) snprintf(m.etag, sizeof m.etag, "%s", resp.etag);
     if(m.off){
-        /* disc.md rev 2: a manifest with mode "off" is never diffed: nothing added, nothing removed */
+        /* linked-devices.md 6.6: a manifest with mode "off" is never diffed: nothing added, nothing removed */
         int have = ix.n; int64_t bytes = 0;
         for(int i = 0; i < ix.n; i++) bytes += ix.e[i].size;
         manifest_free(&m); GIVE_BACK();
@@ -1417,7 +1641,7 @@ static int sync_pass(void){
         sd_write_end();
         snprintf(part, sizeof part, "%s/%s.part", CADENCE_INCOMING_DIR, hex);
         cad_urlenc(f->key, enc, sizeof enc);
-        snprintf(apath, sizeof apath, "/api/disc/v1/songs/%s/audio?profile=sync", enc);
+        snprintf(apath, sizeof apath, "/api/device/v1/songs/%s/audio?profile=sync", enc);
         int ra = 2, dr = DL_NET;
         g_prog_base = 0;
         for(int tries = 0; tries < 6; tries++){
@@ -1482,7 +1706,7 @@ static int sync_pass(void){
         struct stat st; if(stat(dir, &st) || !S_ISDIR(st.st_mode)) continue;   /* only beside songs that are here */
         char enc[200], apath[300], part[CAD_PATH_MAX + 40];
         cad_urlenc(m.covers[i].art, enc, sizeof enc);
-        snprintf(apath, sizeof apath, "/api/disc/v1/art/%s?s=360", enc);
+        snprintf(apath, sizeof apath, "/api/device/v1/art/%s?s=360", enc);
         snprintf(part, sizeof part, "%s.part", full);
         int ra;
         if(download(apath, part, NULL, sync_cancel, NULL, NULL, NULL, 0, &ra, NULL) == DL_OK && sd_write_begin()){
@@ -1506,8 +1730,15 @@ static int sync_pass(void){
     GIVE_BACK();
     pthread_mutex_lock(&g_mu);
     g_st.sync_have = have; g_st.sync_last = now_ms();
+    int keep_etag = complete && !stopped && !failed && !refetch && !trimmed && strcmp(g_done_etag, m.etag);
     if(complete && !stopped && !failed && !refetch && !trimmed) snprintf(g_done_etag, sizeof g_done_etag, "%s", m.etag);
     pthread_mutex_unlock(&g_mu);
+    if(keep_etag && sd_write_begin()){   /* on the card beside the songs: kept across reboots, gone with the card */
+        char e[100]; int n = snprintf(e, sizeof e, "%s\n", m.etag);
+        mkdirs(CADENCE_MUSIC_DIR "/.cadence", 1);
+        write_file_atomic(ETAG_FILE, e, (size_t)n, 0644);
+        sd_write_end();
+    }
     if(changed) atomic_store(&g_cadence_rescan, 1);
     snprintf(fail_json + fj, 20000 - fj, "]");
     const char *state = stopped || failed || !complete ? "partial" : "done";
@@ -1532,7 +1763,7 @@ static void *sync_worker(void *arg){
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 2;
         if(!g_sync_req) pthread_cond_timedwait(&g_cv, &g_mu, &ts);
         int req = g_sync_req;
-        int ok = linked_locked() && atomic_load(&g_wifi);
+        int ok = linked_locked() && atomic_load(&g_wifi) && g_hold_until <= cad_mono_ms();
         if(req && ok) g_sync_req = 0;
         pthread_mutex_unlock(&g_mu);
         long cur = 0; int rep = -1;
@@ -1555,6 +1786,7 @@ void cadence_status_get(cadence_status *s){
     s->live = atomic_load(&g_live_up);
     snprintf(s->server, sizeof s->server, "%s", g_cfg.server);
     snprintf(s->device_name, sizeof s->device_name, "%s", g_cfg.device_name);
+    snprintf(s->sync_folder, sizeof s->sync_folder, "%s", g_folder);
     snprintf(s->account_name, sizeof s->account_name, "%s", g_cfg.account_name);
     s->discord_show = g_cfg.discord_show; s->remote_on = g_cfg.remote_on; s->report_local = g_cfg.report_local;
     s->sync_cap = g_cfg.sync_cap; s->sync_mode = g_cfg.sync_mode; s->allow_http = g_cfg.allow_http;
@@ -1623,7 +1855,7 @@ void cadence_plays_other(int send){
     pthread_mutex_lock(&g_mu); g_st.plays_other = 0; g_st.plays_queued = q; g_next_plays = 0; pthread_mutex_unlock(&g_mu);
     wake();
 }
-/* disc.md 7.1: open while a Cadence screen is open, something plays or it charges; closed after 10 minutes paused with
+/* linked-devices.md 7.1: open while a Cadence screen is open, something plays or it charges; closed after 10 minutes paused with
  * the screen off on battery */
 void cadence_live_want(int screen_open, int playing, int screen_on){
     static int64_t idle_since;
@@ -1700,7 +1932,7 @@ int cadence_live_up(void){ return atomic_load(&g_live_up); }
 int cadence_remote_volume_max(void){ return g_cadence_volmax; }
 int cadence_remote_on(void){ pthread_mutex_lock(&g_mu); int r = g_cfg.remote_on; pthread_mutex_unlock(&g_mu); return r; }
 int cadence_report_local(void){ pthread_mutex_lock(&g_mu); int r = g_cfg.report_local; pthread_mutex_unlock(&g_mu); return r; }
-const char *cadence_device_tab(void){ return g_tab[0] ? g_tab : "disc"; }
+const char *cadence_device_tab(void){ return g_tab[0] ? g_tab : "device"; }
 const char *cadence_device_name(void){ return g_cfg.device_name[0] ? g_cfg.device_name : "Snowsky Disc"; }
 int cadence_clock(int64_t *off){ pthread_mutex_lock(&g_mu); int r = cad_clock_offset(&g_clock, off); pthread_mutex_unlock(&g_mu); return r; }
 const char *cadence_boot_id(void){ return g_boot; }
@@ -1713,7 +1945,7 @@ void cadence_init(void){
     pthread_mutex_lock(&g_mu);
     cfg_load();
     if(g_cfg.server[0]){ cad_url u; if(cad_url_parse(g_cfg.server, &u)) g_url = u; }
-    if(g_cfg.device_id) snprintf(g_tab, sizeof g_tab, "disc-%d", g_cfg.device_id);
+    if(g_cfg.device_id) snprintf(g_tab, sizeof g_tab, "device-%d", g_cfg.device_id);
     g_st.plays_queued = cad_queue_count(PLAYS_FILE);
     g_st.plays_other = cad_queue_count(PLAYS_OTHER);
     g_next_plays = cad_mono_ms() + 20000;

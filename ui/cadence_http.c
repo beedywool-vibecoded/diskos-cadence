@@ -231,7 +231,7 @@ int cad_http_do(cad_req *rq, cad_resp *resp){
     if(!defport){ size_t l = strlen(hostport); snprintf(hostport + l, sizeof hostport - l, ":%d", rq->url->port); }
     int hl = snprintf(head, HEAD_MAX,
         "%s %s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: diskOS-Cadence/%d (diskOS; FW V2.57)\r\n"
-        "X-Disc-Client: %d\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        "X-Device-Client: %d\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         rq->method, rq->url->prefix, rq->path, hostport, CAD_CLIENT_VERSION, CAD_CLIENT_VERSION);
     if(rq->token) hl += snprintf(head + hl, HEAD_MAX - (size_t)hl, "Authorization: Bearer %s\r\n", rq->token);
     if(rq->headers) hl += snprintf(head + hl, HEAD_MAX - (size_t)hl, "%s", rq->headers);

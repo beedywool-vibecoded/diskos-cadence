@@ -15,7 +15,7 @@ enum {
 };
 typedef struct {
     const cad_url *url;
-    const char *method, *path;      /* path after the server's prefix, e.g. "/api/disc/v1/hello" */
+    const char *method, *path;      /* path after the server's prefix, e.g. "/api/device/v1/hello" */
     const char *token;              /* bearer token or NULL */
     const char *headers;            /* extra "Name: value\r\n" lines or NULL */
     const void *body; size_t body_len;
