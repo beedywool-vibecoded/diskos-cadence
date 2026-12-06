@@ -43,7 +43,7 @@ Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>
 The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
 `DISKOS_PREVIEW_HEADERS=1` logs where the page header sits (`[hdr]` Back and title boxes, the first row under them) with the screenshot;
 `DISKOS_PREVIEW_FRAMELOG=1` logs every redraw (`[frame] t=<ms> render=<ms> px=<pixels flushed>`) to that log;
-`mq_ui-preview search:<text>` opens Search with that query's results; `mq_ui-preview beam:1` the Beam picker searching (`DISKOS_PREVIEW_BEAM_PHASE=1`: connecting to "Living Room"). Japanese, Chinese and Korean beyond the
+`mq_ui-preview search:<text>` opens Search with that query's results; `mq_ui-preview ota` taps the Update diskOS row (with `usr/data/updates/pending/ready` and `etc/diskos-ota/*` in the sandbox: "Update ready" > Install), `mq_ui-preview about` opens Device Info; `mq_ui-preview beam:1` the Beam picker searching (`DISKOS_PREVIEW_BEAM_PHASE=1`: connecting to "Living Room"). Japanese, Chinese and Korean beyond the
 built-in subset come from the Disc's stock `SourceHanSans-Regular.ttc` (four faces SC, TC, JP, KR, TrueType outlines;
 the UI's FreeType has no CFF): to see them, put such a file at
 `ui/out/preview/root/usr/project/config/fonts/SourceHanSans-Regular.ttc` (the `material-cjk-*` shots used Noto Sans

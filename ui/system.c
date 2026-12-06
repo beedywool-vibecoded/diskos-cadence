@@ -203,7 +203,8 @@ int sys_find_update(const char *dir, sys_update_t *out){
 /* ---------------------------------------------------------------- check for diskOS updates */
 static int parse_ver(const char *s, int v[3]){
     v[0] = v[1] = v[2] = 0;
-    if(*s == 'v' || *s == 'V') s++;
+    if(!strncmp(s, "dc-", 3)) s += 3;                       /* this fork's release tags (version.h CADENCE_TAG_PREFIX) */
+    else if(*s == 'v' || *s == 'V') s++;
     if(!isdigit((unsigned char)*s)) return -1;
     for(int i = 0; i < 3; i++){
         long x = 0; int digits = 0;
@@ -357,7 +358,7 @@ void system_about_open(int v){
     int rb = ota_rollback_take(&OTA_DEV);                    /* boot rolled a failed update back: tell the user once */
     ui_dialog_t d = dlg_open("Device Info");
     if(rb){
-        char note[80]; snprintf(note, sizeof note, "Update failed to start - back on %s", DISKOS_VERSION);
+        char note[80]; snprintf(note, sizeof note, "Update failed to start - back on Cadence %s", CADENCE_VERSION);
         dlg_text(&d, note, THEME_CLR_STATUS_WARNING);
     }
     lv_obj_set_style_pad_row(d.content, 6, 0);
@@ -401,9 +402,11 @@ static lv_timer_t *g_chk_tm;
 /* UI-thread cache: publish only durably saved records. Failed storage blocks
  * notices until reinitialization, including uncertain directory fsync results. */
 static struct { char available[24], announced[24], dismissed[24]; int bundle, blocked, waiting; } g_notice;
+static int g_auto_enabled;                     /* automatic checks + background downloads (cfg ota_auto, default on) */
 static int notice_version(const char *s, char out[24]){
     unsigned v[3] = {0};
-    if(*s == 'v' || *s == 'V') s++;
+    if(!strncmp(s, CADENCE_TAG_PREFIX, strlen(CADENCE_TAG_PREFIX))) s += strlen(CADENCE_TAG_PREFIX);
+    else if(*s == 'v' || *s == 'V') s++;
     for(int i = 0; i < 3; i++){
         if(*s < '0' || *s > '9') return 0;
         do { v[i] = v[i] * 10 + (unsigned)(*s++ - '0'); if(v[i] > 100000) return 0; }
@@ -423,7 +426,7 @@ static int notice_save(const char *key, const char *version, int bundle){
 }
 int system_ota_available(void){
     return !g_notice.blocked && ota_allowed() && *g_notice.available &&
-        sys_ver_cmp(DISKOS_VERSION, g_notice.available) == -1 &&
+        sys_ver_cmp(CADENCE_VERSION, g_notice.available) == -1 &&
         sys_ver_cmp(g_notice.dismissed, g_notice.available) == -1;
 }
 static void notice_result(const char *tag, int bundle){
@@ -436,6 +439,7 @@ static void notice_result(const char *tag, int bundle){
 static void notice_poll(void){
     char pending[40];
     int cmp = sys_ver_cmp(g_notice.announced, g_notice.available);
+    if(g_notice.bundle && g_auto_enabled && ota_supported(&OTA_DEV)) return;   /* it downloads by itself; "Update ready" follows */
     if(!system_ota_available() || (cmp != -1 && !(g_notice.waiting && cmp == 0)) ||
        !ui_ota_idle() || g_m ||
        ota_pcm_running(&OTA_DEV) || ota_pending(&OTA_DEV, pending, sizeof pending)) return;
@@ -446,7 +450,7 @@ static void notice_poll(void){
         strcpy(g_notice.announced, g_notice.available);
         g_notice.waiting = 1;
     }
-    char msg[80]; snprintf(msg, sizeof msg, tr("diskOS %s is available"), g_notice.available);
+    char msg[80]; snprintf(msg, sizeof msg, tr("Cadence %s is available"), g_notice.available);
     if(ui_toast_hint(msg)) g_notice.waiting = 0;
 }
 static void cb_ota_later(lv_event_t *e){
@@ -469,12 +473,21 @@ static void *chk_thread(void *a){
     return NULL;
 }
 
-/* Download state: 0 idle, 1 running, 2 finished (release publishes rc), 3 joined, awaiting presentation. */
-static struct { pthread_t th; _Atomic int state; ota_prog_t pg; char tag[40]; int rc; } g_dl;
+/* Download state: 0 idle, 1 running, 2 finished (release publishes rc), 3 joined, awaiting presentation.
+ * bg: started by the automatic check (no dialog). Ask first: a background download only stages the verified bundle;
+ * the user installs it from Settings > Device > Updates ("Update ready" > Install = restart into the trial build). */
+static struct { pthread_t th; _Atomic int state; ota_prog_t pg; char tag[40]; int rc, bg; } g_dl;
 static lv_timer_t *g_dl_tm;
 static lv_obj_t *g_dl_lbl, *g_dl_bar, *g_dl_cancel, *g_dl_owner;
 static int g_dl_value, g_dl_disabled;
 static char g_dl_text[128];
+static int auto_wifi_up(void);
+/* Background download bookkeeping (UI thread): spacing between tries, tries this boot, a version given up on, and the
+ * one-time "Update ready" hint after a background download staged a bundle. */
+static struct { uint32_t at; int tries, hint; char dead[24]; } g_bg;
+#define OTA_BG_SPACING_MS (10u * 60u * 1000u)
+#define OTA_BG_TRIES 6
+static int playing_now(void){ return ui_is_playing() || ota_pcm_running(&OTA_DEV); }
 static void dl_forget(lv_obj_t *o){
     if(o != g_dl_owner) return;
     g_dl_lbl = g_dl_bar = g_dl_cancel = g_dl_owner = NULL;
@@ -484,7 +497,7 @@ static void dl_delete(lv_event_t *e){
     dl_forget(o);
     if(g_m == o) g_m = NULL;
 }
-static void *dl_thread(void *a){ (void)a; g_dl.rc = ota_stage(&OTA_DEV, DISKOS_VERSION, g_dl.tag, &g_dl.pg); atomic_store_explicit(&g_dl.state, 2, memory_order_release); return NULL; }
+static void *dl_thread(void *a){ (void)a; g_dl.rc = ota_stage(&OTA_DEV, CADENCE_VERSION, g_dl.tag, &g_dl.pg); atomic_store_explicit(&g_dl.state, 2, memory_order_release); return NULL; }
 static void dl_status(void){
     if(!ui_screen_backlight_on() || !g_dl_owner || g_m != g_dl_owner) return;
     char t[128]; int ph = atomic_load(&g_dl.pg.phase);
@@ -515,13 +528,27 @@ static void dl_tick(lv_timer_t *t){
     int state = atomic_load_explicit(&g_dl.state, memory_order_acquire);
     if(state < 2){ dl_status(); return; }
     if(state == 2){ pthread_join(g_dl.th, NULL); atomic_store(&g_dl.state, 3); }
+    if(g_dl.bg){                                                    /* background: nothing to present but the result */
+        lv_timer_delete(t); g_dl_tm = NULL;
+        int rc = g_dl.rc;
+        atomic_store(&g_dl.state, 0);
+        if(rc == OTA_OK) g_bg.hint = 1;
+        else if(rc == OTA_E_SIG || rc == OTA_E_OLDER || rc == OTA_E_BAD || rc == OTA_E_REJECTED || rc == OTA_E_UNSUPPORTED){
+            char v[24];
+            if(notice_version(g_dl.tag, v)) strcpy(g_bg.dead, v);   /* not this version again this boot */
+        }
+        settings_row_values_refresh();
+        return;
+    }
     if(!ui_screen_backlight_on() || (g_m && g_m != g_dl_owner)) return;
     lv_timer_delete(t); g_dl_tm = NULL;
     int rc = g_dl.rc; char body[120];
     atomic_store(&g_dl.state, 0);
     modal_close();
+    settings_row_values_refresh();
     if(rc == OTA_OK){
-        snprintf(body, sizeof body, "diskOS %s is ready. Restart to finish updating.", g_dl.pg.version);
+        if(playing_now()){ ui_toast(tr("Update ready. Install it in Settings.")); return; }   /* never restart under the music */
+        snprintf(body, sizeof body, tr("Cadence %s installs on restart. If it fails to start, the Disc goes back."), g_dl.pg.version);
         settings_restart_prompt(body);
     } else if(rc == OTA_E_CANCEL) ui_toast("Update cancelled");
     else if(rc == OTA_E_SPACE){
@@ -533,17 +560,10 @@ static void cb_dl_cancel(lv_event_t *e){
     if(lv_event_get_code(e) == LV_EVENT_CLICKED)
         (void)ota_request_cancel(&g_dl.pg);
 }
-static void offer_delete(lv_event_t *e){ free(lv_event_get_user_data(e)); }
-static void cb_ota_go(lv_event_t *e){
-    if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
-    if(!ota_allowed()){ ui_toast(ota_err_text(OTA_E_OFF)); return; }
-    int idle = 0;
-    if(!atomic_compare_exchange_strong(&g_dl.state, &idle, 1)){ ui_toast("Already updating"); return; }
-    memset(&g_dl.pg, 0, sizeof g_dl.pg);
-    const char *tag = lv_obj_get_user_data(lv_event_get_target(e));
-    snprintf(g_dl.tag, sizeof g_dl.tag, "%s", tag);
-    if(pthread_create(&g_dl.th, NULL, dl_thread, NULL) != 0){ atomic_store(&g_dl.state, 0); modal_close(); ui_toast("Couldn't start the update"); return; }
-    ui_dialog_t d = dlg_open("Updating diskOS");
+/* The progress dialog for the running download. Opening it makes a background download a foreground one: its result is
+ * then presented like a download the user started. */
+static void dl_dialog(void){
+    ui_dialog_t d = dlg_open(tr("Downloading update"));
     g_dl_owner = g_m;
     lv_obj_add_event_cb(g_dl_owner, dl_delete, LV_EVENT_DELETE, NULL);
     g_dl_lbl = dlg_text(&d, tr("Downloading..."), THEME_CLR_TEXT_MUTED);
@@ -554,8 +574,53 @@ static void cb_ota_go(lv_event_t *e){
     g_dl_cancel = ui_dialog_button(&d, tr("Cancel"), THEME_CLR_TEXT_SECONDARY, cb_dl_cancel, "system.ota_cancel");
     ui_dialog_finalize(&d);
     g_dl_value = -2; g_dl_disabled = 0; g_dl_text[0] = 0;
+    g_dl.bg = 0;
     dl_status();
+}
+static int dl_start(const char *tag, int bg){
+    int idle = 0;
+    if(!atomic_compare_exchange_strong(&g_dl.state, &idle, 1)) return 0;
+    memset(&g_dl.pg, 0, sizeof g_dl.pg);
+    snprintf(g_dl.tag, sizeof g_dl.tag, "%s", tag);
+    g_dl.bg = bg;
+    if(pthread_create(&g_dl.th, NULL, dl_thread, NULL) != 0){ atomic_store(&g_dl.state, 0); return 0; }
     g_dl_tm = lv_timer_create(dl_tick, 200, NULL);
+    settings_row_values_refresh();
+    return 1;
+}
+static void offer_delete(lv_event_t *e){ free(lv_event_get_user_data(e)); }
+static void cb_ota_go(lv_event_t *e){
+    if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    if(!ota_allowed()){ ui_toast(ota_err_text(OTA_E_OFF)); return; }
+    if(atomic_load(&g_dl.state)){ ui_toast("Already updating"); return; }
+    const char *tag = lv_obj_get_user_data(lv_event_get_target(e));
+    char t[40]; snprintf(t, sizeof t, "%s", tag);                  /* the dialog (and its copy of the tag) goes next */
+    if(!dl_start(t, 0)){ modal_close(); ui_toast("Couldn't start the update"); return; }
+    dl_dialog();
+}
+/* A background download may start: every rule of an automatic check (Wi-Fi up, idle, nothing playing, nothing staged,
+ * updates allowed and automatic), a newer signed release known, not given up on, spaced and bounded per boot. */
+static int bg_eligible(void){
+    char pending[40];
+    return g_auto_enabled && ota_allowed() && ota_supported(&OTA_DEV) && ui_ota_idle() && !g_m &&
+        !atomic_load(&g_dl.state) && !atomic_load(&g_chk.state) && !playing_now() && auto_wifi_up() &&
+        !ota_pending(&OTA_DEV, pending, sizeof pending);
+}
+static void bg_try(void){
+    if(!g_notice.bundle || g_notice.blocked || !*g_notice.available || sys_ver_cmp(CADENCE_VERSION, g_notice.available) != -1) return;
+    if(!strcmp(g_bg.dead, g_notice.available) || g_bg.tries >= OTA_BG_TRIES) return;
+    uint32_t now = lv_tick_get();
+    if(g_bg.tries && (uint32_t)(now - g_bg.at) < OTA_BG_SPACING_MS) return;
+    if(!bg_eligible()) return;
+    char tag[40]; snprintf(tag, sizeof tag, "%s%s", CADENCE_TAG_PREFIX, g_notice.available);
+    g_bg.at = now; g_bg.tries++;
+    dl_start(tag, 1);
+}
+/* While a background download runs it stops as soon as music starts, Wi-Fi drops, or updates (or automatic ones) are
+ * turned off. A download the user is watching (its dialog is open) is theirs to cancel. */
+static void bg_guard(void){
+    if(atomic_load(&g_dl.state) != 1 || !g_dl.bg) return;
+    if(playing_now() || !auto_wifi_up() || !ota_allowed() || !g_auto_enabled) (void)ota_request_cancel(&g_dl.pg);
 }
 static void chk_tick(lv_timer_t *t){
     int st = atomic_load_explicit(&g_chk.state, memory_order_acquire);
@@ -564,34 +629,36 @@ static void chk_tick(lv_timer_t *t){
     lv_timer_delete(t); g_chk_tm = NULL;
     if(g_check.drop){ atomic_store(&g_chk.state, 0); return; }
     if(st == 2) notice_result(g_chk.tag, g_chk.bundle);
-    if(g_check.origin == CHECK_AUTO){ atomic_store(&g_chk.state, 0); return; }
+    if(g_check.origin == CHECK_AUTO){ atomic_store(&g_chk.state, 0); if(st == 2) bg_try(); return; }
     if(st == 3){ atomic_store(&g_chk.state, 0); modal_simple("Check failed", "Couldn't reach GitHub. Check the Wi-Fi connection and try again."); return; }
-    char body[260]; int c = sys_ver_cmp(DISKOS_VERSION, g_chk.tag);
+    char body[260], have[16]; int c = sys_ver_cmp(CADENCE_VERSION, g_chk.tag);
+    const char *ver = g_chk.tag + (strncmp(g_chk.tag, CADENCE_TAG_PREFIX, strlen(CADENCE_TAG_PREFIX)) ? 0 : strlen(CADENCE_TAG_PREFIX));
+    snprintf(have, sizeof have, "%s", CADENCE_VERSION);
     atomic_store(&g_chk.state, 0);
     if(c == -1 && g_chk.bundle && ota_supported(&OTA_DEV) && !ota_allowed()){    /* reported, never downloaded */
-        snprintf(body, sizeof body, tr("diskOS %s is available (you have %s). Updates are turned off in Settings. Turn on Allow diskOS Updates, or install it with the installer from github.com/b0hemia/diskos."), g_chk.tag, DISKOS_VERSION);
-        modal_simple(tr("diskOS updates"), body);
+        snprintf(body, sizeof body, tr("Cadence %s is out (you have %s). Updates are off: turn on Allow diskOS Updates to get it."), ver, have);
+        modal_simple(tr("Updates"), body);
         return;
     }
     if(c == -1 && g_chk.bundle && ota_supported(&OTA_DEV)){
-        snprintf(body, sizeof body, tr("diskOS %s is available (you have %s). Download and install it now?"), g_chk.tag, DISKOS_VERSION);
+        snprintf(body, sizeof body, tr("Cadence %s is out (you have %s). Download it now? You choose when to install."), ver, have);
         char *offer = strdup(g_chk.tag);
         if(!offer){ ui_toast("Couldn't start the check"); return; }
-        ui_dialog_t d = dlg_open("diskOS update");
+        ui_dialog_t d = dlg_open(tr("Update"));
         dlg_text(&d, body, THEME_CLR_TEXT_MUTED);
         lv_obj_t *later = ui_dialog_button(&d, "Later", THEME_CLR_TEXT_SECONDARY, cb_ota_later, "system.ota_later");
-        lv_obj_t *go = ui_dialog_button(&d, "Update", THEME_CLR_ACCENT_EMPHASIS, cb_ota_go, "system.ota_go");
+        lv_obj_t *go = ui_dialog_button(&d, tr("Download"), THEME_CLR_ACCENT_EMPHASIS, cb_ota_go, "system.ota_go");
         lv_obj_set_user_data(later, offer);
         lv_obj_set_user_data(go, offer);
         lv_obj_add_event_cb(go, offer_delete, LV_EVENT_DELETE, offer);
         ui_dialog_finalize(&d);
         return;
     }
-    if(c == -1) snprintf(body, sizeof body, "diskOS %s is available (you have %s), but it has no in-app update. Download it from github.com/b0hemia/diskos and install it with the installer.", g_chk.tag, DISKOS_VERSION);
-    else if(c == 0) snprintf(body, sizeof body, "You have the latest release (%s).", DISKOS_VERSION);
-    else if(c == 1) snprintf(body, sizeof body, "You have %s, newer than the latest release (%s).", DISKOS_VERSION, g_chk.tag);
-    else snprintf(body, sizeof body, "Latest release: %s. Couldn't compare it with %s.", g_chk.tag, DISKOS_VERSION);
-    modal_simple("diskOS updates", body);
+    if(c == -1) snprintf(body, sizeof body, tr("Cadence %s is out (you have %s), with no in-app update. Install it with the installer from github.com/" DISKOS_OTA_REPO "."), ver, have);
+    else if(c == 0) snprintf(body, sizeof body, tr("You have the latest release (Cadence %s)."), have);
+    else if(c == 1) snprintf(body, sizeof body, tr("You have Cadence %s, newer than the latest release (%s)."), have, ver);
+    else snprintf(body, sizeof body, tr("Latest release: %s. Couldn't compare it with Cadence %s."), g_chk.tag, have);
+    modal_simple(tr("Updates"), body);
 }
 /* All coordinator entry points run on the UI thread. Eligibility wiring
  * cancels automatic-only work; attached manual work is unaffected. */
@@ -623,7 +690,6 @@ int system_ota_check_auto(void){
 int ui_ota_idle(void){ return 0; }
 #endif
 static ota_policy_t g_auto_policy;
-static int g_auto_enabled;
 static uint32_t g_auto_poll_at, g_auto_attempt_at;
 static int auto_wifi_up(void){
     char b[8] = {0};
@@ -634,6 +700,8 @@ static int auto_wifi_up(void){
     if(fclose(f) != 0) bad = 1;
     return !bad && n == 3 && !memcmp(b, "up\n", 3);
 }
+/* cfg ota_auto: automatic checks and background downloads, ON unless the user turned it off ("0"). */
+static int auto_on_cfg(void){ return strcmp(cfg_get_str("ota_auto", "1"), "0") != 0; }
 void system_ota_auto_init(void){
     memset(&g_notice, 0, sizeof g_notice);
     const char *keys[] = {"ota_available", "ota_announced", "ota_dismissed"};
@@ -647,7 +715,7 @@ void system_ota_auto_init(void){
     g_notice.bundle = !strcmp(bundle, "1");
     ota_policy_io_t io = ota_policy_device_io();
     ota_policy_init(&g_auto_policy, &io);
-    g_auto_enabled = !strcmp(cfg_get_str("ota_auto", "0"), "1") && ota_policy_enable(&g_auto_policy);
+    g_auto_enabled = auto_on_cfg() && ota_policy_enable(&g_auto_policy);
     g_auto_poll_at = lv_tick_get(); g_auto_attempt_at = g_auto_poll_at - 60000;
 }
 void system_ota_auto_changed(int v){
@@ -655,23 +723,34 @@ void system_ota_auto_changed(int v){
      * contain the new value after an unsuccessful durable rewrite. */
     g_auto_enabled = 0;
     system_ota_check_cancel_auto();
+    bg_guard();
     if(cfg_set_str("ota_auto", v ? "1" : "0") != 0){
         ui_toast("Couldn't save your choice. Try again."); return;
     }
     if(v) g_auto_enabled = ota_policy_enable(&g_auto_policy);
 }
+/* The one-time "Update ready" hint after a background download, shown at an idle moment (never over a dialog). */
+static void ready_hint_poll(void){
+    char pending[40];
+    if(!g_bg.hint || !ui_ota_idle() || g_m) return;
+    if(!ota_pending(&OTA_DEV, pending, sizeof pending)){ g_bg.hint = 0; return; }
+    if(ui_toast_hint(tr("Update ready. Install it in Settings."))) g_bg.hint = 0;
+}
 void system_ota_auto_poll(void){
+    bg_guard();
     if(!g_auto_enabled) return;
-    if(strcmp(cfg_get_str("ota_auto", "0"), "1")){
-        g_auto_enabled = 0; system_ota_check_cancel_auto(); return;
+    if(!auto_on_cfg()){
+        g_auto_enabled = 0; system_ota_check_cancel_auto(); bg_guard(); return;
     }
     uint32_t now = lv_tick_get();
     if((uint32_t)(now - g_auto_poll_at) < 1000) return;
     g_auto_poll_at = now;
     int active = atomic_load(&g_chk.state) && g_check.origin == CHECK_AUTO;
     notice_poll();
+    ready_hint_poll();
     if(!active && (uint32_t)(now - g_auto_attempt_at) < 60000) return;
     if(!active) g_auto_attempt_at = now;
+    bg_try();                                     /* a release found earlier but not downloaded yet (e.g. music started) */
     char pending[40];
     int eligible = ota_allowed() && ota_supported(&OTA_DEV) && ui_ota_idle() &&
         !g_m && !atomic_load(&g_dl.state) && !ota_pcm_running(&OTA_DEV) && auto_wifi_up() &&
@@ -679,6 +758,23 @@ void system_ota_auto_poll(void){
     if(!eligible){ system_ota_check_cancel_auto(); return; }
     if(atomic_load(&g_chk.state)) return;
     if(ota_policy_reserve(&g_auto_policy, g_auto_enabled)) system_ota_check_auto();
+}
+/* Settings > Device > Updates: the update row's name and action follow the state (settings.c). */
+int system_ota_ready(char *ver, size_t n){
+    char pv[40];
+    if(!ota_allowed() || !ota_pending(&OTA_DEV, pv, sizeof pv)) return 0;
+    if(ver) snprintf(ver, n, "%s", pv);
+    return 1;
+}
+const char *system_ota_row_label(void){
+    if(system_ota_ready(NULL, 0)) return tr("Update ready");
+    if(atomic_load(&g_dl.state)) return tr("Downloading update");
+    return tr("Update diskOS");
+}
+const char *system_ota_row_value(void){
+    if(system_ota_ready(NULL, 0)) return tr("Install");
+    if(atomic_load(&g_dl.state)) return tr("View");
+    return tr("Check");
 }
 /* Promotion proof for a TRIAL build (contract 4a). Navigation alone never promotes. After >= 3 minutes up, the trial is
  * kept when (a) a real playback start was confirmed (main.c: g_play_pending cleared by a genuine track change) AND a
@@ -771,13 +867,19 @@ void system_ota_allow_changed(int v){
 void system_check_update_open(int v){
     (void)v;
     char pv[40];
+    if(atomic_load(&g_dl.state) == 1){                          /* a download runs (perhaps in the background): show it */
+        if(g_dl_owner && g_m == g_dl_owner) return;
+        dl_dialog();
+        return;
+    }
     if(atomic_load(&g_dl.state) != 0){ ui_toast("Already updating"); return; }
-    if(ota_allowed() && ota_pending(&OTA_DEV, pv, sizeof pv)){   /* a verified bundle is already staged: only a restart is left */
-        char n[120]; snprintf(n, sizeof n, "diskOS %s is ready. Restart to finish updating.", pv);
+    if(system_ota_ready(pv, sizeof pv)){                         /* "Update ready" > Install: a restart into the trial build */
+        if(playing_now()){ modal_simple(tr("Update ready"), tr("Pause the music first, then tap Install.")); return; }
+        char n[140]; snprintf(n, sizeof n, tr("Cadence %s installs on restart. If it fails to start, the Disc goes back."), pv);
         settings_restart_prompt(n);
         return;
     }
-    if(!DISKOS_OTA_REPO[0]){ modal_simple("diskOS updates", "This build has no update source yet. Update it with the installer."); return; }   /* system.h */
+    if(!DISKOS_OTA_REPO[0]){ modal_simple(tr("Updates"), "This build has no update source yet. Update it with the installer."); return; }   /* system.h */
     if(ota_wifi_down(&OTA_DEV)){ modal_simple("Check failed", "Wi-Fi is not connected. Connect to Wi-Fi and try again."); return; }
     if(atomic_load(&g_chk.state) != 0){
         if(g_check.origin == CHECK_AUTO && !g_check.drop){
@@ -801,7 +903,7 @@ static void cb_reset_go(lv_event_t *e){
 void system_names_reset_applied(void){
     /* Only synchronize after committed worker progress. A refused intent must
      * leave the automatic-check policy as it was. */
-    if(!cfg_get_int("ota_auto",0)){ g_auto_enabled=0; system_ota_check_cancel_auto(); }
+    if(!auto_on_cfg()){ g_auto_enabled=0; system_ota_check_cancel_auto(); bg_guard(); }
     settings_row_values_refresh();
 }
 void system_reset_open(int v){

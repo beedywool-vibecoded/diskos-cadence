@@ -4936,7 +4936,7 @@ int main(int argc, char **argv){
         if(!strcmp(argv[1],"home"))    start = SCR_HOME;
         else if(!strcmp(argv[1],"library")) start = SCR_LIBRARY;
         else if(!strcmp(argv[1],"nowplaying")) start = SCR_NOWPLAYING;
-        else if(!strcmp(argv[1],"settings") || !strncmp(argv[1],"settings:",9)) start = SCR_SETTINGS;
+        else if(!strcmp(argv[1],"settings") || !strncmp(argv[1],"settings:",9) || !strcmp(argv[1],"ota") || !strcmp(argv[1],"about")) start = SCR_SETTINGS;
         else if(!strcmp(argv[1],"workmode")) start = SCR_WORKMODE;
         else if(!strcmp(argv[1],"search") || !strncmp(argv[1],"search:",7)) start = SCR_SEARCH;
         else if(!strcmp(argv[1],"quick")) start = SCR_QUICK;
@@ -4966,6 +4966,8 @@ int main(int argc, char **argv){
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
 #ifdef DISKOS_HOST
     if(argc>1 && !strncmp(argv[1],"search:",7)) search_host_query(argv[1] + 7);   /* preview: Search with results */
+    if(argc>1 && !strcmp(argv[1],"ota")) system_check_update_open(0);   /* preview: the Update diskOS / Update ready row's tap */
+    if(argc>1 && !strcmp(argv[1],"about")) system_about_open(0);        /* preview: Device Info (the diskOS / Cadence version) */
     if(argc>1 && !strncmp(argv[1],"beam:",5)){ void cast_ui_preview(int st, const char *name); cast_ui_preview(atoi(argv[1] + 5), "Living Room"); }   /* preview: the Beam picker in a fixed state (1 searching) */
 #endif
     printf("diskOS up (screen %d)\n", start); fflush(stdout);

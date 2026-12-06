@@ -785,7 +785,7 @@ static const setting_t TABLE[] = {
     { "Device", "Startup", "Default UI",  ST_CYCLER, "boot_default", 0,0,0, OPT_BOOTDEF, 2, NULL, apply_boot_default, 0 },
     { "Device", "Information", "Device Info", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, system_about_open, 0 },
     { "Device", "Updates", "Allow diskOS Updates", ST_TOGGLE, "ota_allow", 0,1,1, NULL, 0, NULL, system_ota_allow_changed, 1 },
-    { "Device", "Updates", "Automatic Update Checks", ST_TOGGLE, "ota_auto", 0,1,1, NULL, 0, NULL, system_ota_auto_changed, 0 },
+    { "Device", "Updates", "Automatic Update Checks", ST_TOGGLE, "ota_auto", 0,1,1, NULL, 0, NULL, system_ota_auto_changed, 1, "Downloads on Wi-Fi, asks first" },
     { "Device", "Updates", "Update diskOS", ST_ACTION, NULL, 0,0,0, NULL,0, "Check", system_check_update_open, 0 },
     { "Device", "Updates", "Stock Update Guide", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, system_update_sd_open, 0 },
     { "Device", "Maintenance", "Restart",     ST_ACTION, NULL, 0,0,0, NULL,0, "Restart", apply_restart, 0 },
@@ -797,7 +797,7 @@ static const setting_t TABLE[] = {
 static int get_val(const setting_t *s){
     if(s->cfg_key && !strcmp(s->cfg_key, "bt_codec")) return mdb_sysconfig_bt_codec();
     if(s->cfg_key && !strcmp(s->cfg_key, "ota_auto"))
-        return !strcmp(cfg_get_str(s->cfg_key, "0"), "1");
+        return strcmp(cfg_get_str(s->cfg_key, "1"), "0") != 0;     /* on unless turned off (system.c auto_on_cfg) */
     return s->cfg_key ? cfg_get_int(s->cfg_key, s->def) : 0;
 }
 static void set_val(const setting_t *s, int v){
@@ -821,7 +821,7 @@ static void set_val(const setting_t *s, int v){
     }
     if(s->apply) s->apply(v);
 }
-/* "1.2.0 (8c29ecbf)": the release plus the first 8 hex of the RUNNING binary's md5 - the build id used in every
+/* "1.2.3 · Cadence 1.0.0\n(8c29ecbf)": the releases plus the first 8 hex of the RUNNING binary's md5 - the build id used in every
  * test record, and true even for a hand-deployed build. Hashed once (the binary is ~2.5 MB), then cached. */
 static void read_about(char *buf, int n){
     static char id[9];
@@ -843,7 +843,8 @@ static void read_about(char *buf, int n){
         }
         if(fd >= 0) close(fd);
     }
-    snprintf(buf, n, "%s (%s)", DISKOS_VERSION, id);
+    (void)*(volatile const char *)CADENCE_RELEASE_MARKER;   /* keeps the marker tools/ota-release.sh checks */
+    snprintf(buf, n, "%s\n(%s)", CADENCE_DISPLAY, id);    /* "1.2.3 · Cadence 1.0.0", then the build id on its own line */
 }
 void settings_diskos_id(char *buf, int n){ read_about(buf, n); }   /* system.c Device Info */
 void settings_restart_prompt(const char *note){ g_restart_note = note; apply_restart(0); }
@@ -881,7 +882,8 @@ static const char *val_text(const setting_t *s, char *buf, int n){
         case ST_SLIDER:   fmt_slider(s, v, buf, n); break;
         case ST_CYCLER: case ST_CHOICE: return (v>=0&&v<s->nopts)?tr(s->opts[v]):"?";
         case ST_READONLY: return tr(s->ro_val?s->ro_val:"");
-        case ST_ACTION:   return tr((s->apply==apply_rescan && scanner_active()) ? "Stop" : (s->ro_val?s->ro_val:""));
+        case ST_ACTION:   if(s->apply == system_check_update_open) return system_ota_row_value();
+                          return tr((s->apply==apply_rescan && scanner_active()) ? "Stop" : (s->ro_val?s->ro_val:""));
     }
     return buf;
 }
@@ -897,11 +899,13 @@ static void setting_value_deleted(lv_event_t *e){
 }
 
 /* Only the Update diskOS row owns this dot; deletion clears its observer. */
-static lv_obj_t *g_ota_dot;
+static lv_obj_t *g_ota_dot, *g_ota_lbl;
 static void ota_dot_deleted(lv_event_t *e){ (void)e; g_ota_dot = NULL; }
+static void ota_lbl_deleted(lv_event_t *e){ if(lv_event_get_target(e) == g_ota_lbl) g_ota_lbl = NULL; }
 static void ota_dot_refresh(void){
+    if(g_ota_lbl && strcmp(lv_label_get_text(g_ota_lbl), system_ota_row_label())) lv_label_set_text(g_ota_lbl, system_ota_row_label());
     if(!g_ota_dot) return;
-    if(system_ota_available()) lv_obj_clear_flag(g_ota_dot, LV_OBJ_FLAG_HIDDEN);
+    if(system_ota_available() || system_ota_ready(NULL, 0)) lv_obj_clear_flag(g_ota_dot, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(g_ota_dot, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -1738,7 +1742,8 @@ void setlist_refresh(void){
         ui_on(row, rr ? radio_row_cb : row_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)i, "settings.row", UI_CORE);
 
         lv_obj_t *lbl = lv_label_create(row);
-        lv_label_set_text(lbl, tr(s->label));
+        lv_label_set_text(lbl, s->apply == system_check_update_open ? system_ota_row_label() : tr(s->label));
+        if(s->apply == system_check_update_open){ g_ota_lbl = lbl; lv_obj_add_event_cb(lbl, ota_lbl_deleted, LV_EVENT_DELETE, NULL); }
         lv_obj_set_pos(lbl, 18, 6);
         lv_obj_set_size(lbl, 232, 20);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
@@ -1766,7 +1771,16 @@ void setlist_refresh(void){
             kit_isolate(row);
             lv_text_get_size(&sz, value, lv_obj_get_style_text_font(vl, 0),
                              lv_obj_get_style_text_letter_space(vl, 0), 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-            vw = sz.x + 4; if(vw < 46) vw = 46; if(vw > 116) vw = 116;
+            vw = sz.x + 4;
+            if(s->apply == system_check_update_open){            /* its action changes (Check, View, Install): room for the widest */
+                const char *alt[] = { tr("Check"), tr("View"), tr("Install") };
+                for(int a = 0; a < 3; a++){
+                    lv_text_get_size(&sz, alt[a], lv_obj_get_style_text_font(vl, 0), lv_obj_get_style_text_letter_space(vl, 0), 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+                    if(sz.x + 4 > vw) vw = sz.x + 4;
+                }
+            }
+            if(vw < 46) vw = 46;
+            if(vw > 116) vw = 116;
             lv_obj_set_pos(lbl, 18, 10);
             lv_obj_set_size(lbl, 250 - vw - 8 - 18, LV_SIZE_CONTENT);
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
