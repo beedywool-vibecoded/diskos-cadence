@@ -147,6 +147,26 @@ static const char *OBJS =
     "      )\n"
     "   ]\n";
 
+static const char *SIG_NOT_PROVIDED =   /* the phone's first report before its metadata (seen on the Disc, 1.0.1) */
+    "signal time=1765000005.000 sender=:1.5 -> destination=(null destination) serial=43 path=" P0 "; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged\n"
+    "   string \"org.bluez.MediaPlayer1\"\n"
+    "   array [\n"
+    "      dict entry(\n"
+    "         string \"Track\"\n"
+    "         variant             array [\n"
+    "               dict entry(\n"
+    "                  string \"Title\"\n"
+    "                  variant                      string \"Not Provided\"\n"
+    "               )\n"
+    "               dict entry(\n"
+    "                  string \"Artist\"\n"
+    "                  variant                      string \"Not Provided\"\n"
+    "               )\n"
+    "            ]\n"
+    "      )\n"
+    "   ]\n"
+    "   array [\n"
+    "   ]\n";
 int main(void){
     bsk_state s; bsk_parser p;
     bsk_init(&s, &p);
@@ -210,6 +230,9 @@ int main(void){
         "      )\n"
         "   ]\n");
     STREQ(s.title, "Podcast 12");
+    /* "Not Provided" is AVRCP's empty: never shown (the view falls back to the player's name or "Phone") */
+    feed(&s, &p, SIG_NOT_PROVIDED);
+    STREQ(s.title, ""); STREQ(s.artist, "");
     printf("btsink_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

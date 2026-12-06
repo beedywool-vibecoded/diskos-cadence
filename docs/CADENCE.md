@@ -1421,7 +1421,39 @@ phone (the avrcp plugin is loaded; the D-Bus policy must let root watch org.blue
 (Android sends it over AVRCP 1.3+), Next/Previous reaching the phone, and whether the stock player also sends title
 frames in this mode (then they agree). No cover: BIP needs obexd, absent on V2.57.
 
+1.0.2 (epoch 3), from the owner's Disc log:
+
+- **The play key in Cover only.** The stock player reads the x2000_key buttons itself (`/dev/input/event0`, not
+  grabbed) and toggles at once; the UI only saw it later, when the position frames stopped (up to 1.6 s grace), and
+  then Cover only coasted for about 4 s, so the owner pressed again and it turned on. Now the UI's key reader treats
+  the play key (code 250) as a toggle of what the screen shows, asks the player for its state 350 ms later (`0202`)
+  and follows that report (`ui/playstate.c` `pptruth_t`: the press shows at once, a report agrees at once or
+  overrules it after 300 ms, the press is forgotten after 2.2 s). The coast is twice as fast. Log:
+  `key: play/pause (code 250, value 1): the stock player toggles, the play key shows it at once`; other keys only in
+  Debug Mode (`key: volume up (code 251) …`).
+- **Slow local starts.** From the player's own log (`fiio_player.log`, ms stamps) a Library tap spent about 1.1 s in
+  our `0666`/`0657` preamble (close and reopen the output, set LOCALPLAYER again) and about 2.1 s in the stock player
+  decoding the song's embedded 2000 x 2000 PNG cover before `[START]`. The preamble is now skipped when the player
+  already has a local song loaded in LOCALPLAYER (`play: no 0666/0657 preamble …`; it is still sent from idle or
+  after another source, where V2.40 needs it). The cover decode is stock: smaller embedded covers (or JPEG) start
+  faster. Each play now logs `play: sent X ms after the tap (Library|Up Next|next|previous|Cadence)` and
+  `play: first audio X ms after the tap (…)`.
+- **Loading shown.** While a song is starting the play button's icon becomes the kit's shape loader (after 300 ms,
+  for at least 500 ms, then the icon springs back): Now Playing (large), Home's mini player (small) and, in Cover
+  only, a small loader in the middle of the cover (`loader-now-playing.png`, `loader-home.png`,
+  `loader-cover-only.png`). Preview: `DISKOS_PREVIEW_START_MS` and `DISKOS_PREVIEW_0657_MS` make the fake player as
+  slow as the Disc (`ui/preview/README.md`). With 1100 ms for `0657` and 2100 ms to start, a Library tap while paused
+  went from first audio at 3320 ms (preamble sent) to 2220 ms.
+- **Cadence synced songs.** `play 4/4 after 126 ms (whole file)` is the file handed over; the rest up to `first
+  audio 1623 ms` was the same `0657` (1.1 s) and the stock cover decode, so it gains the same.
+- **Log findings, no change needed.** `verify /usr/data/mq_ui: size … != … -> quarantined -> installed verified
+  mq_ui from embedded … build trial` is the OTA's normal path when the running file is the previous build; the trial
+  is promoted on the next start that runs it healthy (`ota: PROMOTED …` in `/usr/data/diskos_install.log`).
+  `mq_open /player fail` and `Failed to kill daemon` at boot come from `wifi_up.sh` and the player starting after
+  the UI (now logged as `ipc: /player is not there yet …`). Bluetooth DAC: a phone's first report with "Not
+  Provided" or an empty title now shows the player's name (or "Phone"), never "Not Provided".
+
 Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
 there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key
-hook has no preview input (the x2000_key reader opens on the Disc only).
+hook's only preview input is the play key (`key 112 0` or Space; the x2000_key reader opens on the Disc only).

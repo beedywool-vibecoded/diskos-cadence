@@ -33,6 +33,12 @@ static int g_list[MAXSONGS], g_list_n;   /* the queue: indexes into S */
 static int g_qpos, g_single;
 #define SLOT (MAXSONGS - 1)   /* S[SLOT]: the reserved slot's song */
 static long g_pos;
+/* The Disc's start costs, measured in its player log (2026-12-06), to try the play key's loader and the start path:
+ * DISKOS_PREVIEW_START_MS = from a play to the first audio (V2.57 decodes the file's cover before the decoder starts: about
+ * 2.1 s for a 2000 x 2000 PNG cover, 0.5 s for a small one); DISKOS_PREVIEW_0657_MS = a 0657 work-mode frame while a song
+ * is loaded (the player releases and re-inits its local player: 1.0 to 1.1 s), blocking the frames after it. 0 = instant. */
+static long g_start_ms, g_0657_ms;
+static uint64_t g_hold_until;   /* a started song makes no sound (no position frames) before this */
 static mqd_t g_tx = (mqd_t)-1, g_rx = (mqd_t)-1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -97,6 +103,8 @@ static void go_to_locked(int qpos){
     if(g_list_n <= 0) return;
     g_qpos = (qpos % g_list_n + g_list_n) % g_list_n; g_cur = g_list[g_qpos]; g_pos = 0;
 }
+static uint64_t now_ms(void);
+static void hold_start_locked(void){ g_hold_until = g_start_ms > 0 ? now_ms() + (uint64_t)g_start_ms : 0; }
 /* the reserved slot's first row, read fresh from song.db on each type-5 play (as the stock player does) */
 static int load_slot_locked(void){
     sqlite3 *d; sqlite3_stmt *st; int ok = 0;
@@ -124,8 +132,8 @@ static void handle(const char *f, int n){
     pthread_mutex_lock(&g_mu);
     if(!strcmp(tag, "0201")){
         if(v == 0) g_playing = !g_playing;
-        else if(v == 1){ go_to_locked(g_qpos + 1); g_playing = 1; }
-        else if(v == 2){ if(g_pos > 3000) g_pos = 0; else go_to_locked(g_qpos - 1); g_playing = 1; }
+        else if(v == 1){ go_to_locked(g_qpos + 1); g_playing = 1; hold_start_locked(); }
+        else if(v == 2){ if(g_pos > 3000) g_pos = 0; else go_to_locked(g_qpos - 1); g_playing = 1; hold_start_locked(); }
         write_pcm_locked(); send_state_locked(); send_pos_locked();
     } else if(!strcmp(tag, "0202")){ send_state_locked(); send_pos_locked(); }
     else if(!strcmp(tag, "0103") && n >= 16){
@@ -134,10 +142,13 @@ static void handle(const char *f, int n){
     else if(!strcmp(tag, "0715")){ g_volume = (int)(v > 120 ? 120 : v); send_vol_locked(); }
     else if(!strcmp(tag, "0102")){ g_single = v == 4; }
     else if(!strcmp(tag, "0100") && n >= 16 && strtol((char[5]){ f[12], f[13], f[14], f[15], 0 }, 0, 16) == 5){
-        if(load_slot_locked()){ g_list[0] = SLOT; g_list_n = 1; g_qpos = 0; g_cur = SLOT; g_pos = 0; g_playing = 1; }
+        if(load_slot_locked()){ g_list[0] = SLOT; g_list_n = 1; g_qpos = 0; g_cur = SLOT; g_pos = 0; g_playing = 1; hold_start_locked(); }
         write_pcm_locked(); send_state_locked(); send_pos_locked();
     }
-    else if(!strcmp(tag, "0657")){ char m[16]; snprintf(m, sizeof m, "a607000C%04X", v); send_frame(m); }
+    else if(!strcmp(tag, "0657")){
+        if(g_0657_ms > 0 && g_list_n > 0){ pthread_mutex_unlock(&g_mu); usleep((useconds_t)g_0657_ms * 1000); pthread_mutex_lock(&g_mu); }
+        char m[16]; snprintf(m, sizeof m, "a607000C%04X", v); send_frame(m);
+    }
     else if(!strcmp(tag, "0100") && n >= 16){
         char h[5] = { f[8], f[9], f[10], f[11], 0 }; int idx = (int)strtol(h, 0, 16);
         const char *name = n > 16 ? f + 16 : "";
@@ -146,7 +157,7 @@ static void handle(const char *f, int n){
             if(!name[0] || !strncmp(S[i].album, name, (size_t)(n - 16)) || !strncmp(S[i].artist, name, (size_t)(n - 16)))
                 g_list[nn++] = i;
         if(!nn){ for(int i = 0; i < g_n; i++) g_list[i] = i; nn = g_n; }
-        g_list_n = nn; go_to_locked(idx); g_playing = 1;
+        g_list_n = nn; go_to_locked(idx); g_playing = 1; hold_start_locked();
         write_pcm_locked(); send_state_locked(); send_pos_locked();
     }
     pthread_mutex_unlock(&g_mu);
@@ -162,7 +173,8 @@ static void *player_thread(void *arg){
         if(n > 0){ buf[n < (ssize_t)sizeof buf ? n : (ssize_t)sizeof buf - 1] = 0; handle(buf, (int)n); }
         uint64_t t = now_ms();
         pthread_mutex_lock(&g_mu);
-        if(g_playing && g_n){
+        if(g_playing && g_n && g_hold_until && t >= g_hold_until){ g_hold_until = 0; last_pos = 0; }   /* the first audio */
+        if(g_playing && g_n && !g_hold_until){
             g_pos += (long)(t - last);
             if(g_pos >= S[g_cur].dur){
                 if(g_single){ g_pos = S[g_cur].dur; g_playing = 0; write_pcm_locked(); send_state_locked(); send_pos_locked(); }   /* Single: stops at the end */
@@ -177,12 +189,13 @@ static void *player_thread(void *arg){
 }
 
 /* The Disc's physical buttons (display.c maps the keyboard here). The stock player owns these keys on the Disc. */
+void preview_disc_key(int code);   /* main.c: the UI reads the same key press (x2000_key on the Disc) */
 void fake_player_key(int key){
     pthread_mutex_lock(&g_mu);
     switch(key){
     case 'u': g_volume = g_volume + 2 > 120 ? 120 : g_volume + 2; send_vol_locked(); break;
     case 'd': g_volume = g_volume - 2 < 0 ? 0 : g_volume - 2; send_vol_locked(); break;
-    case 'p': g_playing = !g_playing; write_pcm_locked(); send_state_locked(); send_pos_locked(); break;
+    case 'p': g_playing = !g_playing; write_pcm_locked(); send_state_locked(); send_pos_locked(); preview_disc_key(250); break;
     case 'n': go_to_locked(g_qpos + 1); g_playing = 1; write_pcm_locked(); send_state_locked(); send_pos_locked(); break;
     case 'b': go_to_locked(g_qpos - 1); g_playing = 1; write_pcm_locked(); send_state_locked(); send_pos_locked(); break;
     case 'w': { g_screen = !g_screen; char f[16]; snprintf(f, sizeof f, "aa23000C%04X", g_screen); send_frame(f); break; }
@@ -210,7 +223,12 @@ static void stock_tables(void){
                         " PATH TEXT, NAME TEXT, TITLE TEXT, ALBUM TEXT, ARTIST TEXT, GENRE TEXT, DISC INTEGER, TRACK INTEGER,"
                         " IS_CUE INTEGER, IS_ISO INTEGER, IS_DSD INTEGER, OFFSET BIGINT, DURATION BIGINT, ALBUM_ARTIST TEXT,"
                         " UNIQUE(PLAYLIST_ID,PATH,TRACK));"
-                        "CREATE TABLE IF NOT EXISTS CUSTOM_PLAYLIST_INDEX (LIST_ID INTEGER PRIMARY KEY, LIST_NAME TEXT, M3U_PATH TEXT);",
+                        "CREATE TABLE IF NOT EXISTS CUSTOM_PLAYLIST_INDEX (LIST_ID INTEGER PRIMARY KEY, LIST_NAME TEXT, M3U_PATH TEXT);"
+                        /* V2.57 favourites: without it the book check before a music play fails and every Library tap
+                         * says "Library is finishing setup" */
+                        "CREATE TABLE IF NOT EXISTS MY_LOVE (ID INTEGER PRIMARY KEY AUTOINCREMENT, PATH TEXT, NAME TEXT,"
+                        " TITLE TEXT, ALBUM TEXT, ARTIST TEXT, GENRE TEXT, TRACK INTEGER, IS_CUE INTEGER, IS_ISO INTEGER,"
+                        " DURATION BIGINT);",
                      0, 0, 0);
     sqlite3_close(d);
 }
@@ -232,6 +250,8 @@ void fake_player_start(void){
     g_qpos = g_cur;
     g_pos = (e = getenv("DISKOS_PREVIEW_POS_MS")) ? atol(e) : 74000;
     g_playing = !getenv("DISKOS_PREVIEW_PAUSED");
+    g_start_ms = (e = getenv("DISKOS_PREVIEW_START_MS")) ? atol(e) : 0;
+    g_0657_ms = (e = getenv("DISKOS_PREVIEW_0657_MS")) ? atol(e) : 0;
     pthread_mutex_lock(&g_mu);
     write_pcm_locked(); send_frame("a607000C0008"); send_state_locked(); send_pos_locked();
     pthread_mutex_unlock(&g_mu);

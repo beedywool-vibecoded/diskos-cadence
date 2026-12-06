@@ -56,3 +56,66 @@ int playstate_seek_playing(playstate_t *ps, playstate_seek_t *s,
                                     grace_ms, max_adv_ms);
     return s->active ? 1 : playing;
 }
+
+/* ---- what the play key shows ---- */
+void ppt_init(pptruth_t *t){
+    t->hint = t->rep = -1;
+    t->hint_at = t->serial = t->rep_until = t->rep_serial = 0;
+}
+void ppt_toggle(pptruth_t *t, int shown, unsigned now, unsigned a2_serial){
+    t->hint = !shown; t->hint_at = now; t->serial = a2_serial; t->rep = -1;
+}
+int ppt_effective(pptruth_t *t, int inferred, unsigned now, int a2_valid, unsigned a2_serial, int a2_state){
+    int known = a2_valid && a2_state >= 0 && a2_state <= 2, said = a2_state == 0;
+    if(t->hint >= 0){
+        if(known && a2_serial != t->serial){
+            if(said == t->hint || now - t->hint_at >= PPT_DISAGREE_MS){
+                /* the player's word: a confirmation at once, a contradiction once it had time to act */
+                t->rep = said; t->rep_serial = a2_serial; t->rep_until = now + PPT_REPORT_MS; t->hint = -1;
+            } else t->serial = a2_serial;   /* too early to contradict: sent before the player acted; only a newer one counts */
+        }
+        if(t->hint >= 0){
+            if(now - t->hint_at < PPT_HINT_MS) return t->hint;
+            t->hint = -1;
+        }
+    }
+    if(t->rep >= 0){
+        if(known && a2_serial != t->rep_serial){ t->rep = said; t->rep_serial = a2_serial; t->rep_until = now + PPT_REPORT_MS; }
+        if(inferred == t->rep || (int)(now - t->rep_until) >= 0) t->rep = -1;
+        else return t->rep;
+    }
+    return inferred;
+}
+
+/* ---- a song that is loading ---- */
+int loadvis_step(loadvis_t *v, int pending, unsigned now){
+    if(pending && !v->pending) v->since = now;
+    v->pending = pending;
+    if(!v->shown){
+        if(pending && now - v->since >= LOAD_DELAY_MS){ v->shown = 1; v->shown_at = now; }
+    } else if(!pending && now - v->shown_at >= LOAD_MIN_MS) v->shown = 0;
+    return v->shown;
+}
+void fa_begin(firstaudio_t *f, const fa_obs *pre, int was_playing){
+    f->active = 1;
+    f->token0 = pre->token;
+    f->pos0 = pre->have_track ? pre->pos_ms : -1;
+    f->moved = !pre->have_track || !was_playing;   /* nothing was coming out: any audio now is the new song's */
+    f->have_last = 0;
+    f->last_seq = pre->pos_seq;
+    f->last_pos = 0;
+}
+int fa_step(firstaudio_t *f, const fa_obs *o){
+    if(!f->active || !o->have_track) return 0;
+    if(o->token != f->token0){ f->token0 = o->token; f->moved = 1; f->have_last = 0; }   /* another track (or the same, loaded again) */
+    if(o->pos_seq == f->last_seq) return 0;                                              /* no fresh position frame */
+    f->last_seq = o->pos_seq;
+    long p = o->pos_ms;
+    if(!f->moved && f->pos0 >= 0 && p < f->pos0 - 1500){ f->moved = 1; f->have_last = 0; }   /* the song started again */
+    if(f->moved && (f->have_last ? (p > f->last_pos && p - f->last_pos <= 3000) : (p > 0 && p <= 3000))){
+        f->active = 0;
+        return 1;
+    }
+    f->last_pos = p; f->have_last = 1;
+    return 0;
+}

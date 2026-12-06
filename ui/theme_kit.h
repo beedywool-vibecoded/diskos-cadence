@@ -170,6 +170,7 @@ typedef struct theme_kit {
     void (*receiver)(const rx_parts_t *p, rx_state_t *s);   /* AirPlay receiving composition (see rx_parts_t) */
     void (*np_state)(int playing, int have_track);   /* Now Playing's play state changed (a theme spelling it out) */
     void (*play_state)(int playing);   /* the effective play state (the play key's), every main-loop pass, any screen */
+    void (*pp_loading)(int on);        /* a song loads (main.c, after 300 ms, 500 ms at least): the play keys show the loader */
     void (*title)(lv_obj_t *label, const char *text);   /* set a screen title, already in the theme's case */
     void (*title_fit)(lv_obj_t *label, const char *text);   /* size a content-sized title for this text, BEFORE it is set
                                                             * (face, tracking, the box's width); the caller then sets it */

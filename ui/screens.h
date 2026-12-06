@@ -314,6 +314,12 @@ void ui_pp_glyph(lv_obj_t *label, int playing);   /* set a play/pause glyph (pla
 int  ui_glyph_ink_dy(const lv_font_t *f, uint32_t cp);   /* offset that centres a glyph's ink in its line */
 void ui_glyph_center_ink(lv_obj_t *label);                /* a one-icon label centred by its ink */
 int  ui_pp_icon_playing(int real_playing);   /* returns the play/pause glyph state: prediction if held, else real */
+/* A song that is loading (main.c): from the tap (or next / previous, or a Cadence song asked for) to the first audio.
+ * ui_load_begin before the play frame is sent (kind: "Library", "next", "previous", "Cadence"...); the play key shows
+ * the theme's loader once it has taken 300 ms (then at least 500 ms). The log says "play: first audio X ms after the tap". */
+void ui_load_begin(const char *kind);
+void ui_load_cancel(const char *why);
+int  ui_load_showing(void);       /* the play key shows the loader now */
 const char *ui_eq_name(int i);   /* EQ preset name for index 0..20 (drawer toast) */
 void ui_rescan_library(void);
 int ui_theme_reload_setting(const char *screen,const char *key,int previous);

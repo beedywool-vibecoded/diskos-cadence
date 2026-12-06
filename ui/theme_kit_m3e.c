@@ -810,6 +810,7 @@ static void m3e_home_progress(lv_obj_t *card, int progress, int have_track, lv_c
     lv_obj_invalidate_area(card, &a);
 }
 static home_parts_t g_hp;              /* Home's parts while Home exists (cleared with its root) */
+static void home_loading_apply(void), np_loading_apply(void), co_loading_apply(void);   /* the loader in the play keys (below) */
 static lv_obj_t *g_home_mg;             /* the Search glyph */
 static void home_gone_cb(lv_event_t *e){ (void)e; memset(&g_hp, 0, sizeof g_hp); g_home_mg = NULL; }
 /* every colour Home shows, from the scheme: run at build and again when the album colour moves the scheme */
@@ -930,6 +931,7 @@ static void m3e_home(const home_parts_t *p){
     kit_keep(p->pp_label);
     g_home_progress = -1;
     home_paint();
+    home_loading_apply();
     lv_obj_invalidate(np);
 }
 
@@ -1459,6 +1461,7 @@ static void m3e_np(const np_parts_t *p){
     g_np_playing = -1;
     np_paint();
     sharp_cover_request();
+    np_loading_apply();                                     /* a song still loading when the page is built */
 }
 static void scale_exec(void *o, int32_t v){ lv_obj_set_style_transform_scale(o, v, 0); }
 static void co_play_state(int playing);
@@ -1830,7 +1833,7 @@ static void co_tick(lv_timer_t *t){
     const lv_image_dsc_t *src = co_source();
     if((src ? src->data : NULL) != g_co_src) g_co_dirty = 1;
     if(anim_on()){
-        g_co_speed += (g_co_target - g_co_speed) * 0.1f;       /* ease toward the target: a coast, a wind-up */
+        g_co_speed += (g_co_target - g_co_speed) * 0.2f;       /* ease toward the target: a coast (about 1 s), a wind-up */
         if(fabsf(g_co_speed - g_co_target) < 0.002f) g_co_speed = g_co_target;
     } else g_co_speed = 0;
     if(g_co_speed != 0){ g_co_angle = fmodf(g_co_angle + g_co_speed, 360.f); g_co_dirty = 1; }
@@ -1887,6 +1890,7 @@ static void co_open(void){
     lv_obj_set_style_opa(img, anim_on() ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
     fade(img, 1, NULL);
     sharp_cover_request();
+    co_loading_apply();
 }
 static void co_btn_cb(lv_event_t *e){ (void)e; co_open(); }
 static void co_play_state(int playing){
@@ -1902,6 +1906,55 @@ static void m3e_play_state(int playing){
     if(playing != last && co_up()) fprintf(stderr, "m3e cover-only: %s\n", playing ? "playing, turning" : "paused, coasting to a stop");
     last = playing;
     if(g_co_timer && co_up() && g_co_target != 0.f) lv_timer_resume(g_co_timer);
+}
+/* ================================================================ a song loading: the loader in the play keys
+ * main.c calls this once a song has taken 300 ms from the tap to its first audio (and for 500 ms at least): the kit's
+ * rule "a small shape loader in the button that was pressed". The play key's icon makes way for the ShapeLoader,
+ * contained in the key's own colours, at the icon's size (Now Playing: the 44 px icon -> the 48 px loader; Home: the
+ * 24 px icon -> the 20 px loader); then the icon comes back with the key's spring. Cover only: the small loader in the
+ * middle of the disc, where a record's hole is. */
+static int g_pp_load;
+static lv_obj_t *g_np_ld, *g_home_ld, *g_co_ld;
+static void ld_scale_back(lv_obj_t *o){
+    if(!o || !anim_on()) return;
+    lv_anim_t a; lv_anim_init(&a);
+    lv_anim_set_var(&a, o);
+    lv_anim_set_exec_cb(&a, scale_exec);
+    lv_anim_set_values(&a, 224, 256);
+    lv_anim_set_duration(&a, 380);
+    lv_anim_set_path_cb(&a, path_spring);
+    lv_anim_start(&a);
+}
+static void ld_set(lv_obj_t **slot, lv_obj_t *key, lv_obj_t *glyph, lv_obj_t *spring, int small, uint32_t fg, uint32_t bg){
+    if(g_pp_load){
+        if(*slot || !key) return;
+        lv_obj_t *o = m3_loader_create(key, small, 1, C(fg), C(bg));
+        if(!o) return;
+        kit_isolate(o);
+        lv_obj_add_flag(o, LV_OBJ_FLAG_IGNORE_LAYOUT);
+        lv_obj_align(o, LV_ALIGN_CENTER, 0, 0);
+        track(slot, o);
+        if(glyph) lv_obj_set_style_text_opa(glyph, LV_OPA_TRANSP, 0);
+    } else {
+        if(*slot) lv_obj_delete(*slot);                         /* track(): the slot clears itself */
+        if(glyph){ lv_obj_set_style_text_opa(glyph, LV_OPA_COVER, 0); ld_scale_back(spring); }
+    }
+}
+static void np_loading_apply(void){
+    const m3_scheme_t *s = S();
+    ld_set(&g_np_ld, g_np_pp, g_np_pp, g_np_ppbg, 0, s->on_pc, s->pc);
+}
+static void home_loading_apply(void){
+    const m3_scheme_t *s = S();
+    ld_set(&g_home_ld, g_hp.pp, g_hp.pp_label, g_hp.pp, 1, s->on_primary, s->primary);
+}
+static void co_loading_apply(void){
+    const m3_scheme_t *s = S();
+    ld_set(&g_co_ld, co_up() ? g_co_img : NULL, NULL, NULL, 1, s->on_pc, s->pc);
+}
+static void m3e_pp_loading(int on){
+    g_pp_load = on;
+    np_loading_apply(); home_loading_apply(); co_loading_apply();
 }
 static int m3e_np_cover_hit(int x, int y){
     (void)x; (void)y;
@@ -1943,5 +1996,5 @@ const theme_kit_t theme_kit_m3e = {
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
     .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1, .header_snap = 1,
     .title_placed = m3e_title_placed, .loader = m3e_loader,
-    .np_progress = m3e_np_progress, .pass_end = m3e_pass_end, .play_state = m3e_play_state,
+    .np_progress = m3e_np_progress, .pass_end = m3e_pass_end, .play_state = m3e_play_state, .pp_loading = m3e_pp_loading,
 };

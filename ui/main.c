@@ -2069,23 +2069,44 @@ const char *ui_output_blocked(void){
     return NULL;
 }
 
-/* Optimistic play/pause icon hint. Play state is INFERRED from position advance with a grace period,
- * so the transport glyph lags ~1s when PAUSING (the position stops but the inference waits before it
- * flips to paused); resuming is instant because the position advances immediately. On a play/pause tap
- * we predict the new state and show it at once; the real inference reconciles a beat later. Main-thread
- * only (taps + the glyph refresh both run on the LVGL loop), so no locking. */
-static int      g_pp_hint = -1;          /* -1 none; 0 predict paused; 1 predict playing */
-static uint32_t g_pp_hint_until = 0;
+/* What the play key shows: the one play state for the play glyphs (Now Playing, Home, Quick Settings) and Cover only.
+ * Play state is INFERRED from position advance with a grace period, so it lags a PAUSE by ~1.6 s. A toggle the Disc knows
+ * about predicts the opposite of what was shown, at once: a tap on a play key (ui.c), or the Disc's own play/pause key
+ * (sender_keys: the stock player toggles on its own; before 1.0.2 nothing predicted it, so the cover kept turning for
+ * seconds and a second press resumed). A newer complete a2 report (0 playing, 1 paused; solicited 350 ms after the
+ * toggle) confirms or corrects the prediction (playstate.c pptruth, tests/playstate_test.c). Main thread only. */
+static pptruth_t g_ppt = { -1, 0, 0, -1, 0, 0 };
+static uint32_t g_ppt_probe_at;          /* 0 none, else when to solicit the player's report */
+static int ppt_report(unsigned *serial, int *state){
+    if(playback_source() != PB_SRC_LOCAL || ui_receiver_active()) return 0;   /* the local player's report says nothing then */
+    track_state_t r; unsigned toggle, after;
+    if(!ipc_resume_snapshot(&r, serial, &toggle, &after)) return 0;
+    *state = r.have_track ? r.state : -1;
+    return 1;
+}
+static void ppt_note_toggle(int shown){
+    unsigned serial = 0; int state = -1;
+    (void)ppt_report(&serial, &state);
+    ppt_toggle(&g_ppt, shown, lv_tick_get(), serial);
+    g_ppt_probe_at = lv_tick_get() + PPT_DISAGREE_MS + 50;
+    if(!g_ppt_probe_at) g_ppt_probe_at = 1;
+}
 void ui_pp_tap_hint(void){               /* a toggle tap -> predict the opposite of the current state */
-    g_pp_hint = ui_pp_icon_playing(g_playing) ? 0 : 1;
-    g_pp_hint_until = lv_tick_get() + 2200; /* exceeds the 1600ms position-inference grace */
+    ppt_note_toggle(ui_pp_icon_playing(ui_transport_playing()));
+}
+static int g_pp_shown = -1;              /* what the play keys showed at the end of the last main-loop pass */
+static void ui_pp_key_hint(void){        /* the Disc's key: the player may already have acted, so the state shown before it */
+    ppt_note_toggle(g_pp_shown >= 0 ? g_pp_shown : ui_pp_icon_playing(ui_transport_playing()));
 }
 int ui_pp_icon_playing(int real_playing){
-    if(g_pp_hint >= 0){
-        if((int32_t)(lv_tick_get() - g_pp_hint_until) >= 0){ g_pp_hint = -1; }        /* window lapsed -> trust real */
-        else return g_pp_hint;                                        /* still lagging -> show prediction */
-    }
-    return real_playing;
+    unsigned serial = 0; int state = -1;
+    int valid = ppt_report(&serial, &state);
+    return ppt_effective(&g_ppt, real_playing, lv_tick_get(), valid, serial, state);
+}
+static void ppt_probe_tick(void){         /* main loop: the one solicited report after a toggle */
+    if(!g_ppt_probe_at || (int32_t)(lv_tick_get() - g_ppt_probe_at) < 0) return;
+    g_ppt_probe_at = 0;
+    if(playback_source() == PB_SRC_LOCAL && !ui_receiver_active()) ipc_send_probe("02020008");
 }
 /* set absolute volume 0..120 via the decoded 0715 command (class-2:
  * 0715 + LEN(000C) + <level 4hex>).  The player maps this through the same
@@ -2106,6 +2127,81 @@ int ui_set_volume(int vol){
 void ui_disarm_book_eoc(void);   /* fwd: defined with the sleep statics below (also in screens.h) */
 static int g_book_single_mode = 0;  /* 1 while a book has forced Single play-mode; the next music play restores the user's configured mode */
 static uint32_t g_book_noadopt_until = 0;  /* after an explicit play, don't let book_tick adopt the (possibly still-reported) old book during the transition */
+/* V2.57: the player holds a loaded local song (its newest complete a2 report, this generation: playing or paused, not
+ * stopped) in the LOCALPLAYER work mode (no a607 of another mode). The play preamble (0666 route + 0657 work mode) then
+ * only costs time: the Disc's player log of 2026-12-06 shows 0657 under a loaded song releasing and re-initialising the
+ * local player for 1.0 to 1.1 s (release_local, set out device, init local player twice) before the list is even built,
+ * while a play sent without it under a playing song started its list 0.2 s later. Not V2.40: its mode thread drifts. */
+static int local_session_loaded(void){
+    if(fw_os_ver() != 257 || ui_receiver_in_use()) return 0;
+    track_state_t r; unsigned serial, toggle, after;
+    if(!ipc_resume_snapshot(&r, &serial, &toggle, &after)) return 0;
+    int mode = ipc_player_mode();
+    return r.have_track && r.player_confirmed && !r.provisional && (r.state == 0 || r.state == 1) && (mode < 0 || mode == 8);
+}
+static int local_preamble_needed(void){
+    if(!local_session_loaded()) return 1;
+    fprintf(stderr, "play: no 0666/0657 preamble (a local song is loaded in LOCALPLAYER)\n");
+    return 0;
+}
+/* ---- a song that is loading: the play key's loader and the "first audio" log ----
+ * From the tap (the last touch-down, if it was under 3 s ago) to the first position frame that proves audio of the new
+ * song (playstate.c fa_step), or while the Cadence queue waits for a song (cadence_play_loading). The theme replaces
+ * the play key's icon by its loader after 300 ms, for 500 ms at least (loadvis_step: the kit's timing). */
+static uint32_t g_tap_tick;
+static struct { int active; uint32_t t0; char kind[16]; firstaudio_t fa; } g_load;
+static loadvis_t g_loadvis;
+static int g_load_shown;
+static fa_obs load_obs(const track_state_t *st){
+    fa_obs o = { st->have_track, (unsigned long long)st->playback_token, st->position_ms, st->pos_seq };
+    return o;
+}
+void ui_load_begin(const char *kind){
+    uint32_t now = lv_tick_get();
+    track_state_t st; ipc_get_state(&st);
+    if(!g_load.active){            /* a request while one loads (Cadence asks the player, next twice) keeps the first tap */
+        g_load.t0 = g_tap_tick && now - g_tap_tick < 3000 ? g_tap_tick : now;
+        snprintf(g_load.kind, sizeof g_load.kind, "%s", kind ? kind : "play");
+    }
+    g_load.active = 1;
+    fa_obs o = load_obs(&st);
+    fa_begin(&g_load.fa, &o, ui_is_playing());
+}
+void ui_load_cancel(const char *why){
+    if(!g_load.active) return;
+    g_load.active = 0;
+    fprintf(stderr, "play: no audio to wait for (%s), %u ms after the tap\n", why ? why : "?", (unsigned)(lv_tick_get() - g_load.t0));
+    fflush(stderr);
+}
+int ui_load_showing(void){ return g_load_shown; }
+static void load_note_sent(void){
+    if(g_load.active) fprintf(stderr, "play: sent %u ms after the tap (%s)\n", (unsigned)(lv_tick_get() - g_load.t0), g_load.kind);
+}
+static uint32_t load_tick(const track_state_t *st){   /* every main-loop pass; returns the next deadline (0 none) */
+    uint32_t now = lv_tick_get();
+    int cad = cadence_play_loading();
+    if(cad && !g_load.active) ui_load_begin("Cadence");
+    if(g_load.active){
+        fa_obs o = load_obs(st);
+        if(fa_step(&g_load.fa, &o)){
+            g_load.active = 0;
+            fprintf(stderr, "play: first audio %u ms after the tap (%s)\n", (unsigned)(now - g_load.t0), g_load.kind); fflush(stderr);
+        } else if(!cad && now - g_load.t0 >= 20000){
+            g_load.active = 0;
+            fprintf(stderr, "play: no audio 20 s after the tap (%s)\n", g_load.kind); fflush(stderr);
+        }
+    }
+    int pending = g_load.active || cad;
+    int vis = loadvis_step(&g_loadvis, pending, now);
+    if(vis != g_load_shown){
+        g_load_shown = vis;
+        if(theme_kit()->pp_loading) theme_kit()->pp_loading(vis);
+    }
+    if(pending && !vis) return g_loadvis.since + LOAD_DELAY_MS;
+    if(!pending && vis) return g_loadvis.shown_at + LOAD_MIN_MS;
+    if(g_load.active && !cad) return g_load.t0 + 20000;
+    return 0;
+}
 /* build_idx: the 0100 start index sent when the list is (re)built; -1 = the 0-based position (pos1-1). A jump
  * inside the already-loaded list always uses pos1. */
 /* Returns 1 if the play frame was sent, 0 if it was refused or the send failed. */
@@ -2144,7 +2240,8 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     /* Not while a previous play is still starting (g_playing lags the stream by seconds): 0666 releases the local
      * output under it (seen live). Only the idle / long-gap case needs the preamble. */
     int recent_play = play_recent();
-    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play){
+    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play &&
+       local_preamble_needed()){
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     {   /* always rebuild: the player's queue can change under us (Play Through Folders), so no type-0 shortcut */
@@ -2152,9 +2249,11 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
         snprintf(f, sizeof f, "0100%04X%04X%04X%s",
                  8 + datalen, (build_idx >= 0 ? build_idx : pos1-1) & 0xFFFF, list_type & 0xFFFF, name);
         track_state_t cur; ipc_get_state(&cur);   /* snapshot BEFORE the send: the player's reply may already update the state */
+        ui_load_begin("Library");
         if(ipc_send_cmd(f) == 0){
             sent = 1;
             play_note_sent();
+            load_note_sent();
             fprintf(stderr,"play(build) type=%d pos=%d name='%s' -> %s\n", list_type, pos1, name, f);
             /* rebuild can take seconds - acknowledge + arm completion/timeout.
              * Capture the current track path so we clear only on a REAL track change
@@ -2162,6 +2261,7 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
             play_request_arm(&cur, g_playing);   /* cur and g_playing are the pre-send state */
             ui_toast("Starting...");
         } else {
+            ui_load_cancel("not sent");
             ui_toast("Couldn't start playback");
         }
     }
@@ -2194,7 +2294,7 @@ int ui_play_playlist(long pid, int pos){
     if(n <= 0){ ui_toast("Couldn't prepare playlist - try again"); return 0; }
     g_book_single_mode = 0;                                 /* not a book */
     send_play_mode(cfg_get_int("work_mode", 0));  /* set the music play-mode explicitly - a song-row tap in a playlist does not, and a prior book left Single */
-    if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
+    if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
     if(pos < 1) pos = 1;
     int ppos = mdb_reserved_slot_player_pos(pid, pos);      /* the tapped row in the player's read of the slot */
     if(ppos < 1){ ui_toast("Couldn't find that song"); return 0; }   /* never start a guessed, possibly different song */
@@ -2212,13 +2312,15 @@ int ui_queue_jump(int ord1){
     if(ord1 < 1 || ord1 > 0xFFFF) return -1;
     ui_cancel_book_resume();
     ui_disarm_book_eoc();
-    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent()){
+    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent() &&
+       local_preamble_needed()){
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     ui_note_transport_sent();
     char f[24]; snprintf(f, sizeof f, "0100%04X%04X0000", 16, (ord1 - 1) & 0xFFFF);
+    ui_load_begin("Up Next");
     int rc = ipc_send_cmd(f);
-    if(rc == 0) play_note_sent();
+    if(rc == 0){ play_note_sent(); load_note_sent(); } else ui_load_cancel("not sent");
     fprintf(stderr, "queue jump pos=%d -> %s (rc=%d)\n", ord1, f, rc); fflush(stderr);
     return rc;
 }
@@ -2236,7 +2338,7 @@ int ui_play_plan(mdb_plan_t *plan, int song_id){
         if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
         g_book_single_mode = 0;
         send_play_mode(cfg_get_int("work_mode", 0));
-        if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");
+        if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");
         return ui_play_list_ex(5, "", pos, -1);
     }
     if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
@@ -2459,7 +2561,7 @@ int ui_play_cadence_file(const char *path, const char *title, const char *artist
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
     if(!path || !*path || strlen(path) >= TRACK_PATH_MAX) return 0;
     if(!mdb_reserved_slot_set_track(path, title, artist, album, dur_ms)){ ui_toast("Couldn't play that song"); return 0; }
-    if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");   /* LOCALPLAYER work-mode, as ui_play_book */
+    if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");   /* LOCALPLAYER work-mode, as ui_play_book */
     if(send_play_mode(4) != 0){ ui_toast("Couldn't play that song"); return 0; }   /* Single: the file ends, Cadence plays the next */
     g_book_single_mode = 1;                                 /* the next music play restores the person's play-mode */
     if(!ui_play_list(5, "", 1)) return 0;
@@ -4530,11 +4632,41 @@ static void cadence_track_key(unsigned type, unsigned code, int value){
 }
 static int g_key_fd=-1;
 static unsigned g_volume_keys;   /* real volume presses/repeats, independent of player reports */
+/* The Disc's keys in the log: the play key always (rare, and the one the stock player acts on without telling diskOS), the
+ * others in Debug Mode. Codes from the V2.57 x2000_key reader (the kernel classifies the gestures). */
+static const char *key_name(unsigned code){
+    switch(code){
+    case 250: return "play/pause"; case 268: return "play key long press"; case 269: return "play key double press";
+    case 251: return "volume up"; case 252: return "volume down"; case 266: return "volume up double"; case 267: return "volume down double";
+    case 262: return "volume down long"; case 263: return "volume up long"; case 265: return "power";
+    default: return NULL;
+    }
+}
+static void key_log(unsigned code, int value, int acted){
+    const char *n = key_name(code);
+    int play = code == 250 || code == 268 || code == 269;
+    if(!play && !debug_mode_active()) return;
+    if(n) fprintf(stderr, "key: %s (code %u, value %d)%s\n", n, code, value, acted ? ": the stock player toggles, the play key shows it at once" : "");
+    else fprintf(stderr, "key: code %u value %d\n", code, value);
+    fflush(stderr);
+}
+/* The Disc's play/pause key, read beside the stock player (no grab): the player toggles by itself. Unless a beam owns the
+ * key, the Disc shows the toggle at once (the same prediction as a tap) and tells the Cadence queue a person paused. */
+static void local_playpause_key(void){
+    if(playback_source() != PB_SRC_LOCAL || ui_receiver_active() || !ui_local_playback_allowed()){ key_log(250, 1, 0); return; }
+    track_state_t st; ipc_get_state(&st);
+    if(!st.have_track){ key_log(250, 1, 0); return; }
+    cadence_play_note_toggle();
+    ui_pp_key_hint();
+    ui_load_cancel("play key");
+    key_log(250, 1, 1);
+}
 /* The Disc's physical play/pause key while beaming (Cast and AirPlay). With the interlock held the stock player ignores the key, so
  * the press is exactly one receiver toggle and nothing else; a refused toggle only says so, it never falls back to Local. Before
  * the lock is proven (HO_PAUSING) the beam is cancelled instead: the stock handler may already have acted. */
-static void beam_playpause_key(void){
-    switch(ho_key_route(&g_ho, fw_beam_interlock())){
+static int beam_playpause_key(void){   /* 1 = a beam owned the press */
+    ho_key_act act = ho_key_route(&g_ho, fw_beam_interlock());
+    switch(act){
     case HO_KEY_REMOTE: {
         int rc = aps_sender_active(&g_sender) ? aps_sender_command(&g_sender, PB_CMD_TOGGLE, 0) : cast_sink(PB_CMD_TOGGLE, 0);
         if(rc < 0) sender_notice(PB_CMD_TOGGLE);
@@ -4545,9 +4677,19 @@ static void beam_playpause_key(void){
         break;
     default: break;
     }
+    return act != HO_KEY_PASS;
 }
+#ifdef DISKOS_PREVIEW
+/* preview/fake_player.c: the Disc's play key as the x2000_key reader reads it (the fake player has already toggled) */
+static volatile int g_pv_key;
+void preview_disc_key(int code){ __atomic_store_n(&g_pv_key, code, __ATOMIC_RELEASE); }
+#endif
 static int sender_keys(void){
     static int dropped, tried, fence; static unsigned attempt;
+#ifdef DISKOS_PREVIEW
+    { int k = __atomic_exchange_n(&g_pv_key, 0, __ATOMIC_ACQ_REL);
+      if(k == 250 && !beam_playpause_key()) local_playpause_key(); }
+#endif
     static uint32_t retry_at;
     static pb_source last_source;
     pb_source source = playback_source();
@@ -4591,9 +4733,10 @@ static int sender_keys(void){
         }
         if(ho_key_is_press(ev[i].type, ev[i].code, ev[i].value)){   /* value 0 / 2 and codes 268 / 269 never reach this */
             ipc_note_external_transport();   /* the player toggles on its own: battery drain evidence waits QUIET */
-            if(!dropped && !fence) beam_playpause_key();
+            if(!dropped && (fence || !beam_playpause_key())) local_playpause_key();
             continue;
         }
+        if(ev[i].type == EV_KEY && ev[i].value == 1) key_log(ev[i].code, 1, 0);
         int direction = sender_key_direction(ev[i].type, ev[i].code, ev[i].value);
         if(!dropped && !fence) cadence_track_key(ev[i].type, ev[i].code, ev[i].value);
         if(dropped || !direction) continue;
@@ -5169,7 +5312,10 @@ int main(int argc, char **argv){
         track_state_t vs; playback_display_state(&vs, &st);   /* 15a: what Now Playing / Home / saver draw (a copy of st while LOCAL) */
         if(!ui_receiver_in_use()) ui_record_play(&vs);
         int vplaying = ui_view_playing(), vchg = playback_view_changed();
-        if(theme_kit()->play_state) theme_kit()->play_state(ui_pp_icon_playing(ui_transport_playing()) && !cadence_play_buffering());
+        ppt_probe_tick();
+        uint32_t load_due = load_tick(&st);
+        g_pp_shown = ui_pp_icon_playing(ui_transport_playing());
+        if(theme_kit()->play_state) theme_kit()->play_state(g_pp_shown && !cadence_play_buffering());
         /* when the backlight is off (deep idle) nothing is visible - skip the whole
          * UI refresh; it catches up on wake (last/ last_playing stay stale). */
         /* playback-start timeout: retire only after a quiet, bounded wait with no stream. */
@@ -5346,6 +5492,7 @@ int main(int argc, char **argv){
                     }                                   /* the left edge is reserved for the back-swipe (not armed as a drag) */
                     nav_press_ok = nav_swipe_ok(s_press_scr, fsart_touch || sleep_touch || modal_touch, bl_state != 2);
                     edge_back = nav_press_ok && sx < BACK_START_MAX_X && !screen_on_drag_control(sx, sy);   /* a slow slide from the left edge is still a Back; a slider keeps its drag */
+                    g_tap_tick = lv_tick_get(); if(!g_tap_tick) g_tap_tick = 1;
                     fprintf(stderr,"TAP x=%d y=%d\n",sx,sy); fflush(stderr);
                     if(g_dbg && g_dbgdot){
                         lv_obj_set_pos(g_dbgdot, sx-13, sy-13);
@@ -5746,6 +5893,10 @@ int main(int argc, char **argv){
         }
         if(g_settle_armed && g_settle_started && (int32_t)(g_settle_until-now)>0)wait=ui_deadline_min(wait,now,g_settle_until);
         if(g_play_pending)wait=ui_deadline_min(wait,now,now+250); /* PCM/terminal-sample evidence */
+        if(load_due)wait=ui_deadline_min(wait,now,load_due);       /* the play key's loader: its 300 ms delay, 500 ms minimum */
+        if(g_ppt_probe_at)wait=ui_deadline_min(wait,now,g_ppt_probe_at);
+        if(g_ppt.hint>=0)wait=ui_deadline_min(wait,now,g_ppt.hint_at+PPT_HINT_MS);
+        if(g_ppt.rep>=0)wait=ui_deadline_min(wait,now,g_ppt.rep_until);
         /* Local transport inference now holds a playing seek until its report
          * or timeout. Preserve those expiries without waiting for another IPC frame. */
         if(g_ps_seek.active){

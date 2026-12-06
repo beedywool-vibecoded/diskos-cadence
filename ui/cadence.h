@@ -115,6 +115,7 @@ int  cadence_play_active(void);                           /* the Cadence queue o
 int  cadence_play_transport(int next);                    /* next/previous while it does; 1 = handled */
 void cadence_play_note_toggle(void);
 int  cadence_play_buffering(void);                        /* the song waits for its bytes (the theme's loader shows) */
+int  cadence_play_loading(void);                          /* asked for and not yet taken by the player (the play key's loader) */
 int  cadence_play_seek_hook(long ms);                     /* main.c ui_seek_to: 1 = deferred until the bytes are here */
 typedef struct { char title[CAD_TXT], artist[CAD_TXT]; long dur_ms; int index; } cadence_row;
 int  cadence_play_rows(cadence_row *out, int cap, int *more);   /* Up Next: the current song first; 0 = no queue */

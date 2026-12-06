@@ -597,9 +597,10 @@ static int transport_local(const char *cmd)
         }
     }
     if((is_next || is_prev) && cadence_play_transport(is_next)) return 0;   /* the Cadence queue picks the song */
-    if(is_toggle) cadence_play_note_toggle();
+    if(is_toggle){ cadence_play_note_toggle(); ui_load_cancel("play key"); }
+    else ui_load_begin(is_next ? "next" : "previous");
     ui_note_transport_sent();
-    if(ipc_send_cmd(cmd) < 0){ ui_toast("Player busy - try again"); return -1; }
+    if(ipc_send_cmd(cmd) < 0){ if(!is_toggle) ui_load_cancel("not sent"); ui_toast("Player busy - try again"); return -1; }
     if(is_toggle){
         ui_pp_tap_hint();
         ui_pp_glyph(btn_pp, ui_pp_icon_playing(ui_is_playing()));

@@ -1210,7 +1210,8 @@ int ipc_start(void){
     }
     pthread_mutex_lock(&g_tx_mu);
     g_tx=mq_open("/player", O_WRONLY|O_NONBLOCK);
-    if(g_tx==(mqd_t)-1) fprintf(stderr,"mq_open /player fail: %s\n",strerror(errno));
+    /* At boot the UI starts before the stock player has made its queue: harmless, the next send opens it */
+    if(g_tx==(mqd_t)-1) fprintf(stderr,"ipc: /player is not there yet (%s): the player is still starting, the next send opens it\n",strerror(errno));
     else mq_identity(g_tx, &g_tx_dev, &g_tx_ino);
     pthread_mutex_unlock(&g_tx_mu);
     mq_identity(g_rx, &g_rx_dev, &g_rx_ino);

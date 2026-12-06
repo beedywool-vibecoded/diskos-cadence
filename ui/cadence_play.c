@@ -109,6 +109,7 @@ static void queue_add(char (*keys)[CAD_KEY_MAX], int n, int at_end){
 }
 int cadence_play_active(void){ return ps != PS_IDLE; }
 int cadence_play_buffering(void){ return ps == PS_WAIT_FILE || ps == PS_STALL || ps == PS_SEEK_WAIT; }
+int cadence_play_loading(void){ return cadence_play_buffering() || ps == PS_STARTING; }
 /* Up Next while the Cadence queue plays: rows from the current song on */
 int cadence_play_rows(cadence_row *out, int cap, int *more){
     if(ps == PS_IDLE || !Q){ if(more) *more = 0; return 0; }
@@ -221,8 +222,8 @@ static void queue_tick(void){
             ps = PS_OWNED; last_pos_ms = 0; last_dur_ms = st.duration_ms;
             it_max_pos = 0; it_started = it_tick = t; it_idle_since = 0; it_played = 0;
             if(pend_seek > 1) ui_seek_to((long)(pend_seek * 1000));
-            if(!pend_play){ ui_transport_command("0201000C0000"); user_paused = 1; }
-            if(t_asked){ LOG("first audio %lld ms after the tap", (long long)(t - t_asked)); t_asked = 0; }
+            if(!pend_play){ ui_transport_command("0201000C0000"); user_paused = 1; ui_load_cancel("starts paused"); }
+            if(t_asked){ LOG("the player took the song %lld ms after the tap (first audio follows: \"play: first audio\")", (long long)(t - t_asked)); t_asked = 0; }
             finish_ack(1, NULL);
         } else if(t > ps_deadline){
             LOG("play: no start in 15 s (track %d confirmed %d provisional %d path %s)", st.have_track, st.player_confirmed, st.provisional, st.path);

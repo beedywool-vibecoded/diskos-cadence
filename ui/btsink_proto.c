@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static void cp(char *d, size_t n, const char *s){ size_t l = strlen(s); if(l >= n) l = n - 1; memcpy(d, s, l); d[l] = 0; }
 void bsk_init(bsk_state *s, bsk_parser *p){
@@ -41,6 +42,9 @@ static void apply_str(bsk_state *s, const char *key, const char *v){
     else if(!strcmp(key, "Album")){ dst = s->album; cap = sizeof s->album; }
     else if(!strcmp(key, "Status")){ dst = s->status; cap = sizeof s->status; }
     else if(!strcmp(key, "Name")){ dst = s->name; cap = sizeof s->name; }
+    /* AVRCP's "no such attribute" text (Android sends "Not Provided" before the song's metadata): shown as nothing,
+     * so the view falls back to a neutral placeholder (btsink.c: the player's name, else "Phone") */
+    if(dst != s->status && dst != s->name && (!strcasecmp(v, "Not Provided") || !strcasecmp(v, "Not provided."))) v = "";
     if(!dst || !strcmp(dst, v)) return;
     cp(dst, cap, v); s->gen++;
 }
