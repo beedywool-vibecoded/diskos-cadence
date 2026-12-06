@@ -22,7 +22,7 @@
 typedef struct { int action; const char *name, *sub; } modeinfo_t;
 static const modeinfo_t MODES[] = {
     { 0, "Local Playback",      "Play from the microSD card" },
-    { 2, "Bluetooth Receiving", "Play audio sent from a phone" },
+    { 2, "Bluetooth DAC",       "Play audio sent from a phone" },
     { SOURCE_AIRPLAY, "AirPlay Receiving", "Play audio sent from an iPhone or Mac" },
     { 1, "USB DAC",             "Be a USB sound card for a PC" },
     { 3, "USB Storage",         "Open the card on a computer" },
@@ -350,7 +350,7 @@ static void row_cb(lv_event_t *e){
             switch(m){
                 case 0: ui_toast("Switching to local playback"); break;
                 case 1: ui_toast("Switching to USB DAC"); break;
-                case 2: ui_toast("Switching to Bluetooth receiving"); break;
+                case 2: ui_toast("Switching to Bluetooth DAC"); break;
                 case 3: ui_toast("Switching to USB storage"); break;
             }
         }
