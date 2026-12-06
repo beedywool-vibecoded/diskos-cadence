@@ -31,3 +31,7 @@ tests/cadence_test
 mq_ui
 third_party/out/
 out/
+
+# Docker build helpers (artwork / audio decoders)
+diskos-artdec
+diskos-audiodec

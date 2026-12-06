@@ -65,6 +65,19 @@ static const lv_font_t *note_font(void){
     const lv_font_t *f = TF(ICON_28);
     return lv_font_get_glyph_dsc(f, &g, 0xF001, 0) && g.box_w ? f : TF(UI_28);   /* UI faces fall back to LVGL symbols */
 }
+/* The note and the Settings gear come from one icon face but are drawn at different sizes (Material's music_note fills
+ * less of its square than settings does): scale the note's label so it stands as tall as the gear. */
+static void glyph_match_gear(lv_obj_t *ic, const lv_font_t *f){
+    lv_font_glyph_dsc_t n, g;
+    if(!lv_font_get_glyph_dsc(f, &n, 0xF001, 0) || !lv_font_get_glyph_dsc(TF(ICON_28), &g, 0xF013, 0)) return;
+    if(n.box_h <= 0 || g.box_h <= 0 || n.box_h >= g.box_h) return;   /* as tall already: leave it */
+    int scale = 256 * g.box_h / n.box_h;
+    if(scale > 512) scale = 512;
+    lv_obj_update_layout(ic);
+    lv_obj_set_style_transform_pivot_x(ic, lv_obj_get_width(ic) / 2, 0);
+    lv_obj_set_style_transform_pivot_y(ic, lv_obj_get_height(ic) / 2, 0);
+    lv_obj_set_style_transform_scale(ic, scale, 0);
+}
 static void settings_row_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_show(SCR_SETTINGS); }
 
 /* one app tile in the 2-wide grid (g_list is ROW_WRAP): a big glyph over a small caption */
@@ -84,6 +97,7 @@ static void make_tile(const char *icon, const lv_font_t *ifont, const char *name
     lv_obj_set_style_text_font(ic, ifont, 0);
     lv_obj_set_style_text_color(ic, TC(TEXT_PRIMARY), 0);
     lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 22);
+    if(!strcmp(icon, LV_SYMBOL_AUDIO)) glyph_match_gear(ic, ifont);
     lv_obj_t *l = lv_label_create(r);
     lv_label_set_text(l, name);
     lv_obj_set_style_text_font(l, TF(UI_14), 0);

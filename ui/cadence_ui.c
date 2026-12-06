@@ -16,11 +16,12 @@
 #include "theme_kit.h"
 #include "cadence.h"
 #include "cadence_store.h"
+#include "indic.h"
+#include "rowpool.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#define LIST_MAX 250            /* rows built for one list; past that, search finds the rest */
 #define ROW_W 268
 
 static lv_obj_t *g_hub, *g_list_root, *g_set_root;
@@ -220,10 +221,19 @@ void cadence_open(void){
 }
 void cadence_ui_hub_enter(void){ g_hub_sig = hub_sig(); hub_build(); }
 
-/* ================================================================ lists */
+/* ================================================================ lists
+ * A list is virtual (rowpool.c, as the Library): only the rows on screen exist, bound from a window of the catalog read
+ * on demand (WIN rows around what shows), so a whole library of any size scrolls. A search is read whole (at most
+ * SEARCH_MAX rows). Play all / Download to Disc are ordinary rows above the pooled ones. */
+#define WIN 120
+#define SEARCH_MAX 600
+#define LROW_H 50
+#define LGAP 8
 typedef struct { int kind; char arg[CAD_KEY_MAX]; char title[CAD_TXT]; int32_t scroll; } level;
 static level g_stack[6]; static int g_depth;
-static cst_list g_cur;
+static cst_list g_cur;                  /* rows [g_win, g_win + g_cur.n) of the list */
+static int g_win, g_total, g_nhdr;
+static row_pool_t g_rows;
 static lv_obj_t *g_list_obj;
 static int64_t g_list_lib;
 static int g_list_closed;               /* built before the catalog was open */
@@ -248,40 +258,68 @@ static void open_list(int kind, const char *arg, const char *title){
     if(screen_current() == SCR_CADLIST) list_build();
     else screen_show(SCR_CADLIST);
 }
-static void play_from(int i){
-    const char *keys[LIST_MAX]; int n = 0, start = 0;
-    for(int k = 0; k < g_cur.n && n < LIST_MAX; k++){
-        if(g_cur.type[k] != 's') continue;
-        if(k == i) start = n;
-        keys[n++] = cst_key(&g_cur, k);
-    }
-    if(n && cadence_play_keys(keys, n, start, 0, 1)) screen_show(SCR_NOWPLAYING);
+static level *top(void){ return g_depth > 0 ? &g_stack[g_depth - 1] : NULL; }
+/* row i of the list in the window (read again around i when it is outside); 0 = not available */
+static int row_at(int i){
+    level *l = top();
+    if(!l || i < 0 || i >= g_total) return 0;
+    if(i >= g_win && i < g_win + g_cur.n) return 1;
+    if(l->kind == CL_SEARCH) return 0;
+    int from = i - WIN / 3; if(from < 0) from = 0;
+    cst_list nl;
+    if(cst_query_page((cst_kind)l->kind, l->arg, from, WIN, &nl) < 0) return 0;
+    cst_list_free(&g_cur); g_cur = nl; g_win = from;
+    return i >= g_win && i < g_win + g_cur.n;
 }
-static void item_cb(lv_event_t *e){
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if(i < 0 || i >= g_cur.n) return;
-    char t = g_cur.type[i];
+static char row_type(int i){ return row_at(i) ? g_cur.type[i - g_win] : 0; }
+/* play the list's songs from row i: a queue window around it (cadence_play keeps 100) */
+static void play_from(int i){
+    level *l = top();
+    if(!l) return;
+    int from = i - CAD_QUEUE_MAX / 4; if(from < 0) from = 0;
+    cst_list q; int n;
+    if(l->kind == CL_SEARCH){ q = g_cur; from = 0; n = q.n; }
+    else if((n = cst_query_page((cst_kind)l->kind, l->arg, from, CAD_QUEUE_MAX, &q)) <= 0) return;
+    const char *keys[CAD_QUEUE_MAX]; int k = 0, start = 0;
+    for(int j = 0; j < q.n && k < CAD_QUEUE_MAX; j++){
+        if(q.type[j] != 's') continue;
+        if(from + j == i) start = k;
+        keys[k++] = cst_key(&q, j);
+    }
+    int ok = k && cadence_play_keys(keys, k, start, 0, 1);
+    if(l->kind != CL_SEARCH) cst_list_free(&q);
+    if(ok) screen_show(SCR_NOWPLAYING);
+}
+static void item_open(int i){
+    char t = row_type(i);
+    if(!t) return;
     if(t == 's'){ play_from(i); return; }
     int kind = t == 'a' ? CL_ALBUM_SONGS : t == 'r' ? CL_ARTIST_SONGS : CL_PLAYLIST_SONGS;
     char key[CAD_KEY_MAX], title[CAD_TXT];
-    snprintf(key, sizeof key, "%s", cst_key(&g_cur, i)); snprintf(title, sizeof title, "%s", cst_title(&g_cur, i));
+    snprintf(key, sizeof key, "%s", cst_key(&g_cur, i - g_win)); snprintf(title, sizeof title, "%s", cst_title(&g_cur, i - g_win));
     open_list(kind, key, title);
+}
+static void item_cb(lv_event_t *e){
+    if(lv_event_get_code(e) != LV_EVENT_SHORT_CLICKED) return;
+    int i = row_slot_index(lv_event_get_user_data(e));
+    if(i >= 0) item_open(i);
 }
 /* a long press on a song: Download to Disc / Remove from Disc */
 static void item_long_cb(lv_event_t *e){
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if(i < 0 || i >= g_cur.n || g_cur.type[i] != 's') return;
-    const char *k = cst_key(&g_cur, i);
+    if(lv_event_get_code(e) != LV_EVENT_LONG_PRESSED) return;
+    int i = row_slot_index(lv_event_get_user_data(e));
+    if(row_type(i) != 's') return;
+    const char *k = cst_key(&g_cur, i - g_win);
     int on = !cadence_picked(k);
     cadence_pick(k, on);
     ui_toast(on ? "Added to the Disc. It syncs on Wi-Fi." : "Removed from the Disc.");
 }
-static void play_all_cb(lv_event_t *e){ (void)e; for(int i = 0; i < g_cur.n; i++) if(g_cur.type[i] == 's'){ play_from(i); return; } }
+static void play_all_cb(lv_event_t *e){ (void)e; for(int i = 0; i < g_total && i < 2000; i++) if(row_type(i) == 's'){ play_from(i); return; } }
 static int g_pick_shown;
 static void pick_cb(lv_event_t *e){
     (void)e;
-    if(g_depth < 1) return;
-    level *l = &g_stack[g_depth - 1];
+    level *l = top();
+    if(!l) return;
     int on = !g_pick_shown;
     cadence_pick(l->arg, on);
     g_pick_shown = on;
@@ -290,45 +328,81 @@ static void pick_cb(lv_event_t *e){
     lv_obj_t *t = lv_obj_get_child(r, 0);
     if(t) lv_label_set_text(t, on ? "Remove from Disc" : "Download to Disc");
 }
+static void bind_row(row_slot_t *s, int fresh){
+    if(fresh){
+        s->row = lv_button_create(g_list_obj);
+        lv_obj_clear_flag(s->row, LV_OBJ_FLAG_SCROLLABLE);
+        ui_on(s->row, item_cb, LV_EVENT_SHORT_CLICKED, s, "cadence.list.item", UI_CORE);
+        ui_on(s->row, item_long_cb, LV_EVENT_LONG_PRESSED, s, "cadence.list.pick_song", UI_REACHABLE);
+        for(int j = 0; j < 3; j++) s->label[j] = indic_label_create(s->row);
+    }
+    row_slot_reset(s);
+    lv_obj_t *r = s->row, *t = s->label[0], *a = s->label[1], *c = s->label[2];
+    lv_obj_set_size(r, ROW_W, LROW_H);
+    lv_obj_set_style_radius(r, 12, 0);
+    lv_obj_set_style_bg_color(r, TC(LIST_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(r, LV_OPA_70, LV_STATE_PRESSED);
+    int i = s->index, ok = row_at(i);
+    char ty = ok ? g_cur.type[i - g_win] : 0;
+    const char *title = ok ? cst_title(&g_cur, i - g_win) : "", *sb = ok ? cst_sub(&g_cur, i - g_win) : "";
+    char sub[CAD_TXT * 2 + 16], path[CAD_PATH_MAX];
+    if(ty == 's' && cadence_synced_path(cst_key(&g_cur, i - g_win), path, sizeof path))
+        snprintf(sub, sizeof sub, "%s%s%s", sb, sb[0] ? " \xC2\xB7 " : "", "On Disc");
+    else snprintf(sub, sizeof sub, "%s", sb);
+    int chev = ty && ty != 's', w = chev ? 214 : 232;
+    lv_label_set_text(t, title); lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(t, 18, sub[0] ? 6 : 15); lv_obj_set_size(t, w, 21);
+    lv_obj_set_style_text_font(t, TF(USER_16), 0); lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
+    lv_label_set_text(a, sub); lv_label_set_long_mode(a, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(a, 18, 28); lv_obj_set_size(a, w, 18);
+    lv_obj_set_style_text_font(a, TF(USER_14), 0); lv_obj_set_style_text_color(a, TC(TEXT_SECONDARY), 0);
+    if(!sub[0]) lv_obj_add_flag(a, LV_OBJ_FLAG_HIDDEN);
+    indic_row_fit(r, t, sub[0] ? a : NULL);
+    lv_label_set_text(c, chev ? LV_SYMBOL_RIGHT : "");
+    lv_obj_align(c, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_set_style_text_color(c, TC(TEXT_SECONDARY), 0);
+    if(!chev) lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+    theme_list_row(r);
+}
 static void list_build(void){
-    lv_obj_clean(g_list_root);
-    if(g_depth < 1) return;
-    level *l = &g_stack[g_depth - 1];
+    row_pool_clear(&g_rows);
+    cst_list_free(&g_cur); g_win = 0; g_total = 0; g_nhdr = 0;
+    /* the list object stays for the screen's life (the row pool watches its scrolling); the header is made again */
+    for(int c = (int)lv_obj_get_child_count(g_list_root) - 1; c >= 0; c--){
+        lv_obj_t *o = lv_obj_get_child(g_list_root, c);
+        if(o != g_list_obj) lv_obj_delete(o);
+    }
+    if(g_list_obj){ lv_obj_clean(g_list_obj); lv_obj_scroll_to_y(g_list_obj, 0, LV_ANIM_OFF); }
+    level *l = top();
+    if(!l) return;
     ui_header_cb(g_list_root, l->title, list_back_cb);
-    lv_obj_t *list = make_list(g_list_root);
-    g_list_obj = list;
-    cst_list_free(&g_cur);
-    int n = cst_query((cst_kind)l->kind, l->arg, &g_cur, LIST_MAX);
+    if(!g_list_obj) g_list_obj = make_list(g_list_root);
+    lv_obj_t *list = g_list_obj;
     cadence_status s; cadence_status_get(&s);
     g_list_lib = s.library_updated;
+    int n;
+    if(l->kind == CL_SEARCH) n = cst_query(CL_SEARCH, l->arg, &g_cur, SEARCH_MAX);
+    else { n = cst_count((cst_kind)l->kind, l->arg); if(n > 0 && cst_query_page((cst_kind)l->kind, l->arg, 0, WIN, &g_cur) < 0) n = -1; }
     g_list_closed = n < 0;
-    int songs = 0;
-    for(int i = 0; i < g_cur.n; i++) songs += g_cur.type[i] == 's';
-    if(l->kind == CL_ALBUM_SONGS || l->kind == CL_ARTIST_SONGS || l->kind == CL_PLAYLIST_SONGS || l->kind == CL_LIKED){
-        if(songs) row(list, "Play all", NULL, play_all_cb, NULL, "cadence.list.playall", 0);
+    g_total = n > 0 ? n : 0;
+    int songs_list = l->kind == CL_ALBUM_SONGS || l->kind == CL_ARTIST_SONGS || l->kind == CL_PLAYLIST_SONGS || l->kind == CL_LIKED;
+    if(songs_list){
+        if(g_total){ lv_obj_set_height(row(list, "Play all", NULL, play_all_cb, NULL, "cadence.list.playall", 0), LROW_H); g_nhdr++; }
         if(l->kind == CL_ALBUM_SONGS || l->kind == CL_ARTIST_SONGS){
             g_pick_shown = cadence_picked(l->arg);
-            row(list, g_pick_shown ? "Remove from Disc" : "Download to Disc", NULL, pick_cb, NULL, "cadence.list.pick", 0);
+            lv_obj_set_height(row(list, g_pick_shown ? "Remove from Disc" : "Download to Disc", NULL, pick_cb, NULL, "cadence.list.pick", 0), LROW_H);
+            g_nhdr++;
         }
     }
-    if(n <= 0){
+    if(n <= 0)
         note(list, n < 0 ? "The library isn't ready yet." : s.library_busy ? "Updating the library." : "Nothing here yet.",
              TF(UI_16), TC(TEXT_SECONDARY));
-    }
-    char sub[CAD_TXT * 2 + 16], path[CAD_PATH_MAX];
-    for(int i = 0; i < g_cur.n; i++){
-        const char *t = cst_title(&g_cur, i), *sb = cst_sub(&g_cur, i);
-        if(g_cur.type[i] == 's'){
-            int here = cadence_synced_path(cst_key(&g_cur, i), path, sizeof path);
-            snprintf(sub, sizeof sub, "%s%s%s", sb, here && sb[0] ? " \xC2\xB7 " : "", here ? "On Disc" : "");
-        } else snprintf(sub, sizeof sub, "%s", sb);
-        lv_obj_t *r = row(list, t, sub, item_cb, (void *)(intptr_t)i, "cadence.list.item", g_cur.type[i] != 's');
-        if(g_cur.type[i] == 's') ui_on(r, item_long_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i, "cadence.list.pick_song", UI_REACHABLE);
-    }
-    if(n >= LIST_MAX) note(list, "Search to find more.", TF(UI_14), TC(TEXT_MUTED));
     restyle(g_list_root);
     lv_obj_update_layout(list);
-    if(l->scroll) lv_obj_scroll_to_y(list, l->scroll, LV_ANIM_OFF);
+    if(g_total && !row_pool_start(&g_rows, list, g_total, LROW_H, LGAP, g_nhdr * (LROW_H + LGAP), (lv_obj_get_content_width(list) - ROW_W) / 2,
+                                  g_nhdr, g_nhdr, 1, bind_row))
+        ui_toast("Out of memory");
+    if(l->scroll){ lv_obj_scroll_to_y(list, l->scroll, LV_ANIM_OFF); row_pool_update(&g_rows); }
 }
 void cadence_ui_list_create(lv_obj_t *root){ g_list_root = root; }
 void cadence_ui_list_enter(void){ if(g_depth < 1) push(CL_SONGS, "", "Songs"); list_build(); }
@@ -420,20 +494,25 @@ static void build_link(lv_obj_t *list, const cadence_status *s){
         return;
     }
     if(s->link_phase == CAD_LINK_CODE && s->user_code[0]){
-        note(list, "In Cadence, open Settings, Snowsky Disc, and type", TF(UI_14), TC(TEXT_SECONDARY));
+        /* everything on one screen, no scrolling, inside the round glass: the last control ends about 120 px below
+         * the centre, where the circle is still 270 px wide */
+        lv_obj_set_style_pad_row(list, 6, 0);
+        lv_obj_set_style_pad_bottom(list, 0, 0);
+        lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+        note(list, "In Cadence, open Settings, Linked devices, and type", TF(UI_14), TC(TEXT_SECONDARY));
         lv_obj_t *code = note(list, s->user_code, TF(UI_24), TC(TEXT_PRIMARY));
         lv_obj_set_style_text_letter_space(code, 2, 0);
         if(s->verify_url[0]){
             lv_obj_t *qr = lv_qrcode_create(list);
-            lv_qrcode_set_size(qr, 132);
+            lv_qrcode_set_size(qr, 100);
             lv_qrcode_set_dark_color(qr, TC(FIXED_QR_DARK));
             lv_qrcode_set_light_color(qr, TC(FIXED_QR_LIGHT));
             lv_qrcode_update(qr, s->verify_url, (uint32_t)strlen(s->verify_url));
-            lv_obj_set_style_border_width(qr, 5, 0);
+            lv_obj_set_style_border_width(qr, 4, 0);
             lv_obj_set_style_border_color(qr, TC(FIXED_QR_LIGHT), 0);
-            note(list, "Or scan to open it.", TF(UI_14), TC(TEXT_MUTED));
         }
-        button(list, "Cancel", cancel_cb, "cadence.link.cancel");
+        lv_obj_t *b = button(list, "Cancel", cancel_cb, "cadence.link.cancel");
+        lv_obj_set_size(b, 150, 40);
         return;
     }
     if(s->link_phase == CAD_LINK_CHECKING){ note(list, "Checking the server...", TF(UI_18), TC(TEXT_PRIMARY)); return; }
@@ -466,11 +545,13 @@ static void build_sync(lv_obj_t *list, const cadence_status *s){
     section(list, "What goes on the card");
     choice_row(list, "Liked and kept", "Liked songs, kept playlists, picks", s->sync_mode == CAD_MODE_LIKED, mode_cb, (void *)(intptr_t)CAD_MODE_LIKED, "cadence.sync.liked");
     choice_row(list, "Whole library", "Best first, as much as fits", s->sync_mode == CAD_MODE_EVERYTHING, mode_cb, (void *)(intptr_t)CAD_MODE_EVERYTHING, "cadence.sync.all");
-    choice_row(list, "Picked by hand", "Download to Disc in Cadence", s->sync_mode == CAD_MODE_PICKED, mode_cb, (void *)(intptr_t)CAD_MODE_PICKED, "cadence.sync.picks");
+    choice_row(list, "Picked by hand", "Download to device in Cadence", s->sync_mode == CAD_MODE_PICKED, mode_cb, (void *)(intptr_t)CAD_MODE_PICKED, "cadence.sync.picks");
     choice_row(list, "Off", "Nothing added or removed", s->sync_mode == CAD_MODE_OFF, mode_cb, (void *)(intptr_t)CAD_MODE_OFF, "cadence.sync.off");
     char cap[32];
     if(s->sync_cap > 0) fmt_bytes(s->sync_cap, cap, sizeof cap); else snprintf(cap, sizeof cap, "No limit");
     row(list, "Size limit", cap, cap_cb, NULL, "cadence.sync.cap", 0);
+    char fold[110]; snprintf(fold, sizeof fold, "%s/ on the card", s->sync_folder[0] ? s->sync_folder : "Cadence");
+    row(list, "Folder", fold, NULL, NULL, "cadence.sync.folder", 0);
     note(list, "Syncs on Wi-Fi only.", TF(UI_14), TC(TEXT_MUTED));
 }
 static void build_settings(lv_obj_t *list, const cadence_status *s){
@@ -523,7 +604,7 @@ static void tick_cb(lv_timer_t *t){
         int sg = set_sig(); if(sg != g_set_sig){ g_set_sig = sg; set_build(); } else progress_paint();
     } else if(cur == SCR_CADLIST){
         cadence_status s; cadence_status_get(&s);
-        if(g_depth > 0 && g_cur.n == 0 && (s.library_updated != g_list_lib || (g_list_closed && cst_is_open()))) list_build();   /* the first library pages arrived */
+        if(g_depth > 0 && g_total == 0 && (s.library_updated != g_list_lib || (g_list_closed && cst_is_open()))) list_build();   /* the first library pages arrived */
     }
 }
 void cadence_ui_open_page(const char *name){

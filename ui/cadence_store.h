@@ -31,6 +31,8 @@ typedef struct {
     char *arena; size_t alen, acap;
 } cst_list;
 int  cst_query(cst_kind kind, const char *arg, cst_list *out, int max);   /* rows, -1 error */
+int  cst_query_page(cst_kind kind, const char *arg, int offset, int max, cst_list *out);   /* rows [offset, offset+max) */
+int  cst_count(cst_kind kind, const char *arg);   /* rows in that list, -1 unknown (closed, or a search) */
 void cst_list_free(cst_list *l);
 static inline const char *cst_key(const cst_list *l, int i){ return l->arena + l->key[i]; }
 static inline const char *cst_title(const cst_list *l, int i){ return l->arena + l->title[i]; }

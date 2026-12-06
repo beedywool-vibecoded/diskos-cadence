@@ -255,30 +255,29 @@ static int run(cst_list *l, char type, const char *sql, const char *arg, int max
     sqlite3_finalize(st);
     return l->n;
 }
-int cst_query(cst_kind kind, const char *arg, cst_list *out, int max){
+/* one page of a browse list: rows [offset, offset + max) in the list's order (search: offset ignored, at most max) */
+int cst_query_page(cst_kind kind, const char *arg, int offset, int max, cst_list *out){
     memset(out, 0, sizeof *out);
     if(max <= 0) max = 2000;
+    if(offset < 0) offset = 0;
+    static const char *const SQL[] = {
+        [CL_SONGS] = "SELECT key,title,artist,album,dur,0 FROM song ORDER BY sort LIMIT ?1",
+        [CL_LIKED] = "SELECT key,title,artist,album,dur,0 FROM song WHERE liked=1 ORDER BY liked_at DESC, sort LIMIT ?1",
+        [CL_ALBUMS] = "SELECT key,name,artist,'',0,count FROM album ORDER BY sort LIMIT ?1",
+        [CL_ARTISTS] = "SELECT key,name,'','',0,count FROM artist ORDER BY sort LIMIT ?1",
+        [CL_PLAYLISTS] = "SELECT key,name,'','',0,count FROM playlist ORDER BY sort LIMIT ?1",
+        [CL_ALBUM_SONGS] = "SELECT key,title,artist,'',dur,track FROM song WHERE album_key=?1 ORDER BY disc,track,sort LIMIT ?2",
+        [CL_ARTIST_SONGS] = "SELECT key,title,album,'',dur,0 FROM song WHERE artist_key=?1 ORDER BY album, disc, track LIMIT ?2",
+        [CL_PLAYLIST_SONGS] = "SELECT s.key,s.title,s.artist,s.album,s.dur,0 FROM plsong p JOIN song s ON s.key=p.song WHERE p.pl=?1 ORDER BY p.pos LIMIT ?2",
+    };
+    static const char TYPE[] = { [CL_SONGS] = 's', [CL_LIKED] = 's', [CL_ALBUMS] = 'a', [CL_ARTISTS] = 'r', [CL_PLAYLISTS] = 'p',
+                                 [CL_ALBUM_SONGS] = 's', [CL_ARTIST_SONGS] = 's', [CL_PLAYLIST_SONGS] = 's' };
+    static const int SUB[] = { [CL_ALBUMS] = 1, [CL_ARTISTS] = 2, [CL_PLAYLISTS] = 2 };
+    static const int ARG[] = { [CL_ALBUM_SONGS] = 1, [CL_ARTIST_SONGS] = 1, [CL_PLAYLIST_SONGS] = 1 };
     pthread_mutex_lock(&g_mu);
     if(!g_db){ pthread_mutex_unlock(&g_mu); return -1; }
     int r = 0;
-    switch(kind){
-    case CL_SONGS:
-        r = run(out, 's', "SELECT key,title,artist,album,dur,0 FROM song ORDER BY sort LIMIT ?1", NULL, max, 0); break;
-    case CL_LIKED:
-        r = run(out, 's', "SELECT key,title,artist,album,dur,0 FROM song WHERE liked=1 ORDER BY liked_at DESC, sort LIMIT ?1", NULL, max, 0); break;
-    case CL_ALBUMS:
-        r = run(out, 'a', "SELECT key,name,artist,'',0,count FROM album ORDER BY sort LIMIT ?1", NULL, max, 1); break;
-    case CL_ARTISTS:
-        r = run(out, 'r', "SELECT key,name,'','',0,count FROM artist ORDER BY sort LIMIT ?1", NULL, max, 2); break;
-    case CL_PLAYLISTS:
-        r = run(out, 'p', "SELECT key,name,'','',0,count FROM playlist ORDER BY sort LIMIT ?1", NULL, max, 2); break;
-    case CL_ALBUM_SONGS:
-        r = run(out, 's', "SELECT key,title,artist,'',dur,track FROM song WHERE album_key=?1 ORDER BY disc,track,sort LIMIT ?2", arg, max, 0); break;
-    case CL_ARTIST_SONGS:
-        r = run(out, 's', "SELECT key,title,album,'',dur,0 FROM song WHERE artist_key=?1 ORDER BY album, disc, track LIMIT ?2", arg, max, 0); break;
-    case CL_PLAYLIST_SONGS:
-        r = run(out, 's', "SELECT s.key,s.title,s.artist,s.album,s.dur,0 FROM plsong p JOIN song s ON s.key=p.song WHERE p.pl=?1 ORDER BY p.pos LIMIT ?2", arg, max, 0); break;
-    case CL_SEARCH: {
+    if(kind == CL_SEARCH){
         char like[200]; size_t o = 0;
         like[o++] = '%';
         for(const char *c = arg ? arg : ""; *c && o + 3 < sizeof like; c++){ if(*c == '%' || *c == '_' || *c == '\\') like[o++] = '\\'; like[o++] = *c; }
@@ -287,11 +286,38 @@ int cst_query(cst_kind kind, const char *arg, cst_list *out, int max){
         r = run(out, 'r', "SELECT key,name,'','',0,count FROM artist WHERE name LIKE ?1 ESCAPE '\\' ORDER BY sort LIMIT ?2", like, each, 2);
         if(r >= 0) r = run(out, 'a', "SELECT key,name,artist,'',0,count FROM album WHERE name LIKE ?1 ESCAPE '\\' ORDER BY sort LIMIT ?2", like, out->n + each, 1);
         if(r >= 0) r = run(out, 's', "SELECT key,title,artist,album,dur,0 FROM song WHERE title LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\' ORDER BY sort LIMIT ?2", like, max, 0);
-        break;
-    }
-    }
+    } else if((unsigned)kind < sizeof SQL / sizeof SQL[0] && SQL[kind]){
+        char sql[400];
+        snprintf(sql, sizeof sql, "%s OFFSET %d", SQL[kind], offset);
+        r = run(out, TYPE[kind], sql, ARG[kind] ? arg : NULL, max, SUB[kind]);
+    } else r = -1;
     pthread_mutex_unlock(&g_mu);
     return r < 0 ? -1 : out->n;
+}
+int cst_query(cst_kind kind, const char *arg, cst_list *out, int max){ return cst_query_page(kind, arg, 0, max, out); }
+/* how many rows a browse list has (-1: unknown, the catalog is closed or the kind is a search) */
+int cst_count(cst_kind kind, const char *arg){
+    static const char *const SQL[] = {
+        [CL_SONGS] = "SELECT COUNT(*) FROM song",
+        [CL_LIKED] = "SELECT COUNT(*) FROM song WHERE liked=1",
+        [CL_ALBUMS] = "SELECT COUNT(*) FROM album",
+        [CL_ARTISTS] = "SELECT COUNT(*) FROM artist",
+        [CL_PLAYLISTS] = "SELECT COUNT(*) FROM playlist",
+        [CL_ALBUM_SONGS] = "SELECT COUNT(*) FROM song WHERE album_key=?1",
+        [CL_ARTIST_SONGS] = "SELECT COUNT(*) FROM song WHERE artist_key=?1",
+        [CL_PLAYLIST_SONGS] = "SELECT COUNT(*) FROM plsong p JOIN song s ON s.key=p.song WHERE p.pl=?1",
+    };
+    if((unsigned)kind >= sizeof SQL / sizeof SQL[0] || !SQL[kind]) return -1;
+    int n = -1;
+    pthread_mutex_lock(&g_mu);
+    sqlite3_stmt *st;
+    if(g_db && sqlite3_prepare_v2(g_db, SQL[kind], -1, &st, NULL) == SQLITE_OK){
+        if(strstr(SQL[kind], "?1")) sqlite3_bind_text(st, 1, arg ? arg : "", -1, SQLITE_STATIC);
+        if(sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return n;
 }
 int cst_song_get(const char *key, cst_song *s){
     memset(s, 0, sizeof *s);
