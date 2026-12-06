@@ -50,7 +50,7 @@ static void apply_str(bsk_state *s, const char *key, const char *v){
 }
 static void apply_num(bsk_state *s, const char *key, long v){
     if(!strcmp(key, "Duration")){ if(s->duration_ms != v){ s->duration_ms = v; s->gen++; } }
-    else if(!strcmp(key, "Position")){ s->position_ms = v; s->pos_gen++; s->gen++; }
+    else if(!strcmp(key, "Position")){ if(s->position_ms != v) s->gen++; s->position_ms = v; s->pos_gen++; }
 }
 /* what an object path is: a player (…/playerN), the A2DP stream (…/fdN, …/sepN/fdN), a device (…/dev_XX) */
 static int path_kind(const char *v){
@@ -123,6 +123,8 @@ void bsk_line(bsk_state *s, bsk_parser *p, const char *line){
         cp(p->path, sizeof p->path, k ? v : "");
         p->kind = k;
         p->msg_ok = 1;
+        if(k == BSK_K_TRANSPORT) s->seen_tp = 1;
+        else if(k == BSK_K_PLAYER) s->seen_player = 1;
         return;
     }
     if(!strncmp(l, "dict entry(", 11)){ p->expect_key = 1; return; }
@@ -186,26 +188,51 @@ long bsk_position_now(const bsk_state *s, long ms_since_report){
 }
 int bsk_transport_active(const bsk_state *s){ return !strcmp(s->transport, "active"); }
 
+void bsk_poll_begin(bsk_state *s){ s->seen_tp = 0; s->seen_player = 0; }
+void bsk_poll_end(bsk_state *s, long now){
+    if(s->transport[0] && !s->seen_tp){ s->transport[0] = 0; s->tp_path[0] = 0; s->gen++; }   /* the stream object went */
+    if(s->path[0] && !s->seen_player) player_gone(s);
+    s->poll_t = now ? now : 1;
+}
+
+/* a Position value seen at `now`: does the song move in step with the clock? */
+static void pos_report(bsk_state *s, long p, long now){
+    if(!s->ev.have_run){
+        s->ev.have_run = 1; s->ev.run_p = s->ev.last_p = p; s->ev.run_t = s->ev.last_t = now; return;
+    }
+    long dp = p - s->ev.last_p, dt = now - s->ev.last_t;
+    if(dp < -500 || dp > dt + 1500 ||                                  /* went back (a frozen value again) or jumped (a seek) */
+       (now - s->ev.run_t) - (p - s->ev.run_p) > 1000){               /* the clock ran on, the position did not */
+        s->ev.run_p = p; s->ev.run_t = now;
+    }
+    s->ev.last_p = p; s->ev.last_t = now;
+    if(p - s->ev.run_p >= BSK_PROGRESS_MS) s->ev.progress_t = now;
+}
+
 int bsk_phone_audio(bsk_state *s, long now){
     int active = bsk_transport_active(s), playing = bsk_playing(s);
+    int polled = s->poll_t && now - s->poll_t < BSK_POLL_FRESH_MS;
     char ident[sizeof s->ev.ident];
     snprintf(ident, sizeof ident, "%s\x1f%s", s->title, s->artist);
+    int named = s->title[0] || s->artist[0];
     if(!s->ev.init){                                   /* the first look: what is there now is no "new" song */
-        s->ev.init = 1; s->ev.was_active = active; s->ev.was_playing = playing; cp(s->ev.ident, sizeof s->ev.ident, ident);
+        s->ev.init = 1; s->ev.was_active = active; s->ev.quiet_since = now; s->ev.pos_gen = s->pos_gen;
+        if(named) cp(s->ev.ident, sizeof s->ev.ident, ident);
     }
-    if(strcmp(ident, s->ev.ident)){                    /* another song from the player: show it */
+    /* another song from the player (an empty one is a Track being refilled, or "Not Provided"): show it */
+    if(named && strcmp(ident, s->ev.ident)){
         cp(s->ev.ident, sizeof s->ev.ident, ident);
-        if(s->title[0] || s->artist[0]){ s->ev.suppressed = 1; s->ev.on = 0; s->ev.arm_at = 0; }
+        s->ev.quiet_since = now; s->ev.on = 0; s->ev.have_run = 0;
     }
-    if(active && !s->ev.was_active){ s->ev.suppressed = 0; s->ev.arm_at = 0; }      /* the stream (re)started */
-    if(!playing && s->ev.was_playing){ s->ev.suppressed = 0; s->ev.arm_at = 0; }    /* the player paused */
-    s->ev.was_active = active; s->ev.was_playing = playing;
-    if(!active){ s->ev.on = 0; s->ev.arm_at = 0; return 0; }
+    if(active && !s->ev.was_active){ s->ev.quiet_since = now; s->ev.on = 0; s->ev.have_run = 0; }   /* the stream (re)started */
+    s->ev.was_active = active;
+    if(s->pos_gen != s->ev.pos_gen){ s->ev.pos_gen = s->pos_gen; pos_report(s, s->position_ms, now); }
+    if(s->ev.progress_t == now){ s->ev.quiet_since = now; s->ev.on = 0; }   /* the song moves: it is what plays */
+    if(playing && !polled){ s->ev.quiet_since = now; s->ev.on = 0; }        /* nothing reads Position: believe the Status */
+    if(!active){ s->ev.on = 0; s->ev.quiet_since = now; return 0; }
     if(!s->path[0]){ s->ev.on = 1; return 1; }         /* sound, but no player to show */
-    if(playing){ s->ev.on = 0; s->ev.arm_at = 0; return 0; }
-    if(s->ev.suppressed) return 0;
-    if(!s->ev.arm_at) s->ev.arm_at = now ? now : 1;
-    if(now - s->ev.arm_at >= BSK_STALE_MS) s->ev.on = 1;
+    if(s->ev.on) return 1;
+    if(now - s->ev.quiet_since >= (playing ? BSK_FROZEN_MS : BSK_STALE_MS)) s->ev.on = 1;
     return s->ev.on;
 }
 

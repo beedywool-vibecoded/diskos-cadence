@@ -597,35 +597,10 @@ static void meta_tick(void){
     if(cadence_key_for_path(r.path, key, sizeof key) && cst_song_get(key, &so))
         ipc_set_track_override(r.path, so.title, so.artist, so.album, (long)(so.dur * 1000));
 }
-/* the theme's loader while a song waits for its bytes (first bytes, a stall, a seek beyond the part), over any screen */
-static lv_obj_t *g_buf;
-static void buffer_ui_tick(void){
-    int64_t t = now_mono();
-    int want = cadence_play_buffering() && ui_screen_backlight_on() && (ps != PS_WAIT_FILE || t - t_asked > 500);
-    if(!want){ if(g_buf){ lv_obj_delete(g_buf); g_buf = NULL; } return; }
-    if(g_buf) return;
-    g_buf = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(g_buf);
-    lv_obj_set_size(g_buf, 150, 40);
-    lv_obj_align(g_buf, LV_ALIGN_BOTTOM_MID, 0, -34);
-    lv_obj_set_style_radius(g_buf, 20, 0);
-    lv_obj_set_style_bg_color(g_buf, TC(SURFACE_RAISED), 0);
-    lv_obj_set_style_bg_opa(g_buf, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(g_buf, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *box = lv_obj_create(g_buf);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, 32, 32); lv_obj_align(box, LV_ALIGN_LEFT_MID, 8, 0);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    ui_loader(box, 1, 1);
-    lv_obj_t *l = lv_label_create(g_buf);
-    lv_label_set_text(l, "Loading...");
-    lv_obj_set_style_text_font(l, TF(UI_14), 0);
-    lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
-    lv_obj_align(l, LV_ALIGN_LEFT_MID, 48, 0);
-}
+/* 1.0.5 (owner): no "Loading..." chip over the screen while a song waits for its bytes; the play button's loader
+ * (main.c load_tick: cadence_play_loading covers the first bytes, a stall and a seek beyond the part) is the only sign. */
 void cadence_play_tick(void){
     meta_tick();
-    buffer_ui_tick();
     command_tick();
     avrcp_tick();
     queue_tick();

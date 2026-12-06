@@ -12,6 +12,15 @@
  * AVRCP metadata. Long enough for the phone to wind down the stream after a pause (Android keeps the transport active
  * for a few seconds after the music app pauses; the real figure is to be read on the Disc). */
 #define BSK_STALE_MS 5000
+/* The phone may also say "playing" while its song does not move (seen on the owner's Disc with Instagram Reels, 1.0.4:
+ * the music app's Status flapped playing / paused / playing every few reports with Position frozen at 9086 ms). A song
+ * counts as really playing only once its Position has advanced BSK_PROGRESS_MS in step with the clock (signals, and
+ * the GetManagedObjects poll every second, which reads BlueZ's Position); "playing" without that for BSK_FROZEN_MS
+ * while the stream flows is "Phone audio" too, and "Phone audio" ends only on such progress, a new song or the stream
+ * stopping, never on a Status flip. */
+#define BSK_PROGRESS_MS 2500
+#define BSK_FROZEN_MS 4500      /* > the first poll (1 s) + BSK_PROGRESS_MS + a tick: a real start is proved before it */
+#define BSK_POLL_FRESH_MS 3500     /* a poll reply this recent: Position is being read (else "playing" is trusted) */
 #define BSK_DEVS 4
 typedef struct {
     char title[BSK_TEXT], artist[BSK_TEXT], album[BSK_TEXT], status[24], path[BSK_PATH], name[64];
@@ -24,8 +33,13 @@ typedef struct {
     char transport[16], tp_path[BSK_PATH];
     /* the phones' names (org.bluez.Device1 Alias, else Name), from GetManagedObjects */
     struct { char path[BSK_PATH], alias[64]; } dev[BSK_DEVS];
-    /* bsk_phone_audio()'s own memory */
-    struct { int init, was_active, was_playing, suppressed, on; long arm_at; char ident[2 * BSK_TEXT]; } ev;
+    /* the GetManagedObjects poll: which of the known objects its reply still had, and when the last reply ended */
+    int seen_tp, seen_player;
+    long poll_t;
+    /* bsk_phone_audio()'s own memory: the quiet time (no proof the song moves) runs from quiet_since; the current run
+     * of Position reports moving in step with the clock started at (run_p, run_t); the last report (last_p, last_t) */
+    struct { int init, was_active, on, have_run; unsigned pos_gen; long quiet_since, run_p, run_t, last_p, last_t, progress_t;
+             char ident[2 * BSK_TEXT]; } ev;
 } bsk_state;
 typedef struct {
     char path[BSK_PATH];            /* the object the message is about ("" = none we follow) */
@@ -46,11 +60,15 @@ long bsk_position_now(const bsk_state *s, long ms_since_report);
 /* the A2DP transport is streaming */
 int bsk_transport_active(const bsk_state *s);
 /* Is what comes out of the Disc something else than the player's song (a Reel, a video)? Call every tick with a
- * monotonic ms clock. 1 when the transport is active and either no player object is there, or the player has said
- * paused / stopped for BSK_STALE_MS with the stream still flowing. Back to 0 at once when the player plays, when a new
- * Track arrives (shown until the player next pauses or the stream next starts), or when the stream stops (the last
- * song then shows paused, as before). */
+ * monotonic ms clock (each new Position value counts as reported at that tick). 1 when the transport is active and
+ * either no player object is there, or nothing proved the song moving for BSK_STALE_MS (paused / stopped) or
+ * BSK_FROZEN_MS (saying playing). Back to 0 only when the song's Position runs on BSK_PROGRESS_MS in step with the
+ * clock, a new song arrives, or the stream stops (the last song then shows paused, as before). Without a fresh poll
+ * (BSK_POLL_FRESH_MS) a "playing" Status is believed, as Position is then not read. */
 int bsk_phone_audio(bsk_state *s, long now_ms);
+/* the GetManagedObjects poll: before its reply's lines, and after the last one (objects the reply lacks are gone) */
+void bsk_poll_begin(bsk_state *s);
+void bsk_poll_end(bsk_state *s, long now_ms);
 /* the phone's name for the device the player / transport belongs to ("" = unknown) */
 const char *bsk_phone_name(const bsk_state *s);
 #endif

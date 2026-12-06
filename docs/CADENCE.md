@@ -1598,3 +1598,97 @@ Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is se
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
 there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key
 hook's only preview input is the play key (`key 112 0` or Space; the x2000_key reader opens on the Disc only).
+
+1.0.5 (epoch 6), from the owner's report on 1.0.4 ("scrolling still goes back, mostly when going up", "the scroll
+doesn't follow the finger", Reels on the Bluetooth DAC still showing the paused song, "remove the starting popup") and
+the Disc's own log (Debug Mode, read-only):
+
+- **The "Back" while scrolling was Home.** The owner reproduced it twice; both times the log says `TAP x=172 y=354` /
+  `HOME swipe from screen 29` and `TAP x=205 y=322` / `HOME swipe from screen 3`, each followed by a `scroll:` line
+  (the list did scroll), and no `BACK swipe` at all. A thumb scrolling the list up from low on the screen pushes up
+  from the bottom edge. 1.0.4's Home rule (`gs_is_home`) asked only for a start at y >= 320 (a full-width 40 px band,
+  36 px into the circle at x 205), an early direction up and 60 px: it never looked at `gs.scrolled`, and the
+  mid-gesture take (`gs_took`) then made LVGL let go of the list and the release went Home without its time limit.
+  Now `ui/gesture.c` holds every touch navigation in one function, `gs_decide()`, which `main.c` calls both while the
+  finger moves (the take) and at the release; the screen branches only dispatch. Every rule (Back, Home, the Quick
+  Settings pull and close, Now Playing's page swipe) refuses a gesture under which anything moved content (an LVGL
+  list scroll, the cover flow's drag, the rim dial), and asks for its axis over the first 24 px (2.5 x), the first
+  30 px (|across| <= 0.6 |along|), the whole path (the summed sideways wandering <= 0.6 x the travel) and the end
+  (2.5 x):
+  - Back: from within 34 px of the round left edge, right, at least 90 px; slower than 700 ms only from the edge band
+    (as before).
+  - Home: from within 24 px of the round bottom edge and x 120 to 240, up, at least 60 px (or the swipe setting), a
+    flick: under 500 ms and at least 0.25 px/ms; never after a scroll. On a list that reaches the bottom of the glass,
+    a Home swipe therefore only works where the list cannot scroll (the press starts on something that does not
+    scroll, or the list is too short): the list wins, by the owner's rule.
+  - The Quick Settings pull: from within 24 px of the round top edge and x 120 to 240; once the drawer follows the
+    finger, LVGL lets go of the touch (no list scrolls under the drawer). Closing it by a swipe up: never after a scroll.
+  Every navigation logs `<what> sx= sy= dx= dy= dt= scrolled= dir= path=x/y` (`BACK swipe`, `HOME swipe`, `QS pull`,
+  `QS close`, `NP hub swipe`, `BACK swipe (Now Playing)`, `BACK swipe (cover flow)`), and an edge slide that was not one
+  logs `BACK refused (<reason>) ...` or `HOME refused (<reason>) ...` (start, jump, scrolled, early-dir, short,
+  first-30, end-dir, path-vertical / path-sideways, slow). No LVGL `GESTURE` handler or other touch path navigates
+  (searched: `LV_EVENT_GESTURE`, `lv_indev_get_gesture_dir`: none; the other `screen_back()` calls are header buttons,
+  app flows and the saver's wake). Tests (`ui/tests/gesture_test.c`, 44 checks) replay paths through the same calls as
+  the touch loop: the owner's two Home starts pushed up with the list scrolling, 640 thumb paths along the left rim
+  from y 120 to 300 and back (5 offsets into the band, 4 end curls up to 220 px right, 4 sample spacings, 8 to 40 ms a
+  sample, with and without a scroll), a thumb arc down then right, a zigzag, a bent start, and the real swipes.
+- **The list did not follow the finger.** Two causes, both measured in the preview with the new lag figure of the
+  `scroll:` line (finger travel minus content travel per read, away from the list's ends):
+  1. LVGL starts a scroll only after `scroll_limit` px (18 on the Disc) and then moves the list by each read's step:
+     the travel before the start was never applied, so the list sat 18 px behind the finger for the whole drag (the
+     preview, 14 px limit, 11 px steps: lag 11 px all along). `ui/scrollfeel.c` now catches the list up with the
+     finger over the next reads when the scroll starts (half the gap, at least 6 px a read, only inside the list's
+     range), and the limit is 14 px: lag 0 to 0.2 px on average, at most 5 px for two reads.
+     `DISKOS_SCROLL_FOLLOW=0` turns the catch-up off for an A/B.
+  2. A press on a row the list's edge cuts (the bottom rows on a round screen: exactly where a thumb starts a scroll up)
+     focused it, and an LVGL button has `SCROLL_ON_FOCUS`: an animated scroll pulled the row into view while the finger
+     dragged, so the list moved at about 0.6 of the finger for a quarter of a second (Settings, a drag up from y 322:
+     lag up to 34 px; the culprit was a `scroll_y_anim` on the list during the drag), and a tap on such a row jumped the
+     list. The Disc has no keypad focus to keep in view: the touch's press clears the flag on the pressed object and
+     its parents before LVGL focuses it. After: lag 0.
+  The rim dial for lists (a drag along the outer 34 px ring turned the list like a wheel, clockwise = down, up to 6x
+  faster with speed) is off (`RIM_LISTS 0` in `main.c`): on the right half it moved the list against the finger, and it
+  was never 1:1. The cover flow keeps its dial. The touch itself is read as it comes (the loop wakes on the panel's
+  input and reads it every pass; the Disc's log shows a pass every 5 to 7 ms during a scroll). The `scroll:` line
+  now ends with `drag lag max N px, mean M px over K reads (caught up C px)`.
+- **Bluetooth DAC with Reels.** The Disc's log during Reels (1.0.4): the music app's `MediaPlayer1` flaps
+  `playing 9086` / `paused 9086` / `playing 9087` / `paused 9086` ... (Position frozen), and the one `phone audio` the
+  view reached was undone by the next `playing`: 1.0.4 went back to the song on any "playing" and restarted its 5 s on
+  every "paused". The transport side was not the problem in that log (at the switch the stream was already active,
+  read from `GetManagedObjects`); whether the stock BlueZ sends the transport's `PropertiesChanged` is still not seen
+  in a log. Now (`ui/btsink_proto.c`, `bsk_phone_audio`):
+  - a song counts as playing only once its Position has run 2.5 s in step with the clock (`BSK_PROGRESS_MS`: a run
+    restarts when the value goes back, jumps, or lags the clock by more than 1 s); "Phone audio" ends only on that,
+    a new song, or the stream stopping, never on a Status flip;
+  - "Phone audio" comes when the stream flows and nothing proved the song moving for 5 s (paused / stopped) or 4.5 s
+    (saying playing with a frozen Position, `BSK_FROZEN_MS`: longer than the first poll plus the 2.5 s proof, so a
+    real start never flashes it);
+  - every second while the source is Bluetooth DAC, `btsink.c` reads the whole BlueZ tree (`GetManagedObjects` with
+    `dbus-send`): the transport's State, the player's Status and Position (BlueZ moves a playing Position on by itself
+    between the phone's reports, so a real song keeps proving itself; a frozen one falls back to the phone's value at
+    every flip) and the objects themselves (one missing from the reply is gone, signal or not). Without a fresh poll
+    (3.5 s) a "playing" Status is believed as before;
+  - the monitor listens to `PropertiesChanged` on every path under `/org/bluez` (any interface; 1.0.4 matched the
+    player and the transport by `arg0` only), the ObjectManager, and `/org/bluealsa` (logged only). BlueALSA runs
+    inside the stock player (`libbluealsa_play.so`), so `org.bluealsa` exists only while the sink runs; its PCM1 in
+    this build has no `Running` property (`Delay`, `SoftVolume`, `Sampling`, `Transport`... only), so it cannot tell
+    whether audio flows: not used.
+  Debug Mode logs every raw signal (`btsink: <s.ms> sig path=... member=... <strings and numbers>`), every poll
+  (`poll: stream active, player ..., status paused (changed), position 9086 ms (same)`) and Position-only changes; all
+  `btsink:` lines carry the monotonic time. Tests: `reels_tests` in `ui/tests/btsink_test.c` (60 s of 750 ms flips
+  around 9086 ms, 2 s "playing" stints with BlueZ's moving Position, a steady "playing" with a frozen Position, a real
+  start from pause with the stream active, the transport vanishing without a signal).
+- **No "Starting..." popup.** The toast after a list play (`ui_play_list_ex`) and Cadence's "Loading..." chip over the
+  screen are gone; the play button's loader (1.0.2) is the only loading sign, and it covers Cadence's first bytes, a
+  stall and a seek beyond the downloaded part (`cadence_play_loading`). A song tapped in Library, a playlist, the
+  folder browser, Search results or Cadence's lists opens Now Playing, where the loader shows; Up Next returns to Now
+  Playing. Error toasts ("Couldn't start playback", "Can't play this file.") stay.
+
+To check on the Disc (the preview cannot):
+- scroll lists with the thumb from low on the screen, up and down: no `HOME swipe` / `BACK swipe` lines, and the
+  `HOME refused (scrolled)` / `BACK refused (...)` lines say why; a real Home flick from the bottom edge's middle on a
+  screen that does not scroll there (Now Playing, Quick Settings' screens), a real Back from the left edge;
+- the `scroll:` lines' `drag lag` while dragging slowly (expected about 0, at most a few px for a read or two);
+- Bluetooth DAC with Reels in Debug Mode: the `sig` and `poll:` lines (how often the Status flips, whether the
+  transport's `PropertiesChanged` appears, how far BlueZ's Position moves in a "playing" stint), "Phone audio" within
+  about 5 s and staying through the flips, the song back within about 3.5 s of playing music again.

@@ -59,7 +59,9 @@ each icon's ink sits from its button's centre (ink box centre and weighted centr
 centre marked (`docs/assets/cadence/centring/`). A `drag` step takes a fifth number, its duration in ms (default 300):
 `3000 drag 180 300 180 80 120` is a fling. With `DISKOS_M3E_FRAMETIME=1` each list scroll logs one `scroll:` line
 (frames, fps, longest gap, redraw time and area, loop passes); `DISKOS_SCROLL_FAST=0` keeps the old 33 ms tick while a
-list moves, for an A/B.
+list moves, for an A/B. The `scroll:` line ends with the drag's lag (finger travel minus content travel per read,
+away from the list's ends: `drag lag max N px, mean M px over K reads (caught up C px)`); `DISKOS_SCROLL_FOLLOW=0`
+turns off the catch-up of the travel LVGL drops before a scroll starts, for an A/B.
 Bluetooth DAC without a phone: `DISKOS_PREVIEW_BTSINK=1` stands for the source switch, and `preview/fakedbus/`
 replays a phone (build `gcc -O1 -o fakedbus preview/fakedbus/fakedbus.c`, copy it to
 `out/preview/root/usr/bin/dbus-send` and `.../dbus-monitor`, run with `FAKEDBUS_DIR=$PWD/preview/fakedbus`): the

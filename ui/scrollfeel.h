@@ -13,7 +13,11 @@
  *
  * With DISKOS_M3E_FRAMETIME=1 or Debug Mode, each scroll gesture logs one line:
  *   scroll: 52 frames in 1450 ms (35.9 fps), longest gap 48 ms; redraw 2.10 ms, 81795 px each; 140 loop passes
- *   (LVGL 0.90 ms, the rest of the loop 0.20 ms each)
+ *   (LVGL 0.90 ms, the rest of the loop 0.20 ms each); drag lag max 5 px, mean 0.2 px over 40 reads (caught up 11 px)
+ * The drag lag is the finger's travel minus the content's, per read while pressed, away from the list's ends.
+ *
+ * 1.0.5: the list follows the finger 1:1 (scrollfeel.c: the travel before LVGL's scroll_limit is caught up, and a
+ * press no longer focuses a half-visible row into view with an animation that fought the drag).
  */
 #define SF_FAST_MS 16
 #define SF_THROW   5          /* LVGL's per-tick momentum loss at 16 ms (10 % at 33 ms: 1 - 0.9^(16/33) = 5 %) */

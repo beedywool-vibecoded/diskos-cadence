@@ -28,13 +28,23 @@
 
 #define DBUS_MONITOR "/usr/bin/dbus-monitor"
 #define DBUS_SEND "/usr/bin/dbus-send"
-#define LOG(...) do { fprintf(stderr, "btsink: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while(0)
+static int64_t now_ms(void);
+int debug_mode_active(void);
+/* every line carries the monotonic time (s.ms), so a device log shows how fast the phone flips its state */
+#define LOG(...) do { int64_t t_ = now_ms(); fprintf(stderr, "btsink: %lld.%03lld ", (long long)(t_ / 1000), (long long)(t_ % 1000)); \
+                      fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while(0)
+/* Debug Mode only: every raw signal and poll, for the next device log */
+#define DLOG(...) do { if(debug_mode_active()) LOG(__VA_ARGS__); } while(0)
 
 int ui_get_source_mode(void);
 #define SOURCE_BT_SINK 2           /* main.c source_send(): 0657000C0006 */
 
-typedef struct { pid_t pid; int fd; size_t len; char line[1024]; bsk_parser p; } child_t;
-static child_t g_mon = { -1, -1 }, g_q = { -1, -1 };
+typedef struct { pid_t pid; int fd; size_t len; char line[1024]; bsk_parser p; int raw; char msg[700]; size_t mlen; } child_t;
+static child_t g_mon = { -1, -1 }, g_q = { -1, -1 }, g_poll = { -1, -1 };
+/* the poll's reply, fed in one go at its end (a Track refilled across two reads would look like a new song) */
+static char *g_pbuf; static size_t g_plen, g_pcap;
+static int64_t g_poll_next;
+#define POLL_MS 1000
 static pid_t g_reap[6];
 static bsk_state g_s;
 static int g_active, g_published, g_phone;
@@ -75,7 +85,26 @@ static pid_t spawn(const char *bin, char *const argv[], int *out_fd){
 static void child_stop(child_t *c){
     if(c->pid > 0){ kill(c->pid, SIGTERM); reap_later(c->pid); }
     if(c->fd >= 0) close(c->fd);
-    c->pid = -1; c->fd = -1; c->len = 0;
+    c->pid = -1; c->fd = -1; c->len = 0; c->mlen = 0;
+}
+/* Debug Mode: one log line per D-Bus message the monitor printed (its header's path / interface / member, then its
+ * strings and numbers, squeezed onto one line) */
+static void raw_flush(child_t *c){
+    if(c->mlen){ c->msg[c->mlen] = 0; DLOG("sig %s", c->msg); c->mlen = 0; }
+}
+static void raw_line(child_t *c, const char *l){
+    if(!c->raw || !debug_mode_active()) return;
+    while(*l == ' ' || *l == '\t') l++;
+    if(!strncmp(l, "signal ", 7)){
+        raw_flush(c);
+        const char *a = strstr(l, " path=");
+        l = a ? a + 1 : l;
+    } else if(!strncmp(l, "array [", 7) || !strncmp(l, "]", 1) || !strncmp(l, ")", 1) || !strncmp(l, "dict entry(", 11)) return;
+    else if(!strncmp(l, "variant", 7)){ l += 7; while(*l == ' ') l++; }
+    size_t n = strlen(l);
+    if(c->mlen + n + 2 >= sizeof c->msg) n = sizeof c->msg - c->mlen > 2 ? sizeof c->msg - c->mlen - 2 : 0;
+    if(c->mlen && n){ c->msg[c->mlen++] = ' '; }
+    memcpy(c->msg + c->mlen, l, n); c->mlen += n;
 }
 /* reads what is there; 1 = the child ended */
 static int child_read(child_t *c){
@@ -84,13 +113,15 @@ static int child_read(child_t *c){
         ssize_t n = read(c->fd, b, sizeof b);
         if(n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
         if(n <= 0){
-            if(c->len){ c->line[c->len] = 0; bsk_line(&g_s, &c->p, c->line); c->len = 0; }
+            if(c->len){ c->line[c->len] = 0; raw_line(c, c->line); bsk_line(&g_s, &c->p, c->line); c->len = 0; }
+            raw_flush(c);
             return 1;
         }
         for(ssize_t i = 0; i < n; i++){
-            if(b[i] == '\n'){ c->line[c->len] = 0; bsk_line(&g_s, &c->p, c->line); c->len = 0; }
+            if(b[i] == '\n'){ c->line[c->len] = 0; raw_line(c, c->line); bsk_line(&g_s, &c->p, c->line); c->len = 0; }
             else if(c->len < sizeof c->line - 1) c->line[c->len++] = b[i];
         }
+        if(c->raw && c->len == 0) raw_flush(c);   /* the monitor prints whole messages: what is read is complete */
     }
 }
 /* an object path BlueZ gave us, checked before it goes on a command line (no shell, but still) */
@@ -116,16 +147,63 @@ static void query_start(const char *player){
     memset(&g_q.p, 0, sizeof g_q.p); g_q.len = 0;
     g_query_t = now_ms();
 }
+/* Every POLL_MS while the source is Bluetooth DAC: the whole BlueZ tree (GetManagedObjects), so the transport's
+ * State, the player's Status and Position (BlueZ moves a playing Position on by itself) are read even when no signal
+ * comes (the stock BlueZ may not send the transport's PropertiesChanged; an object can vanish unannounced). */
+static void poll_start(void){
+    if(g_poll.pid > 0) return;
+    char dest[] = "--dest=org.bluez", pr[] = "--print-reply", sys[] = "--system", tmo[] = "--reply-timeout=2000", root[] = "/";
+    char objs[] = "org.freedesktop.DBus.ObjectManager.GetManagedObjects";
+    char *const argv[] = { "dbus-send", sys, pr, tmo, dest, root, objs, NULL };
+    g_poll.pid = spawn(DBUS_SEND, argv, &g_poll.fd);
+    g_plen = 0;
+}
+/* the poll's reply so far; 1 = it ended (then it has been applied) */
+static int poll_read(void){
+    for(;;){
+        if(g_plen + 4096 + 1 > g_pcap){
+            size_t cap = g_pcap ? g_pcap * 2 : 16384;
+            if(cap > (1u << 20)){ g_plen = 0; cap = g_pcap; }      /* runaway: drop it */
+            char *nb = cap != g_pcap ? realloc(g_pbuf, cap) : g_pbuf;
+            if(!nb) return 1;
+            g_pbuf = nb; g_pcap = cap;
+        }
+        ssize_t n = read(g_poll.fd, g_pbuf + g_plen, 4096);
+        if(n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+        if(n > 0){ g_plen += (size_t)n; continue; }
+        break;
+    }
+    g_pbuf[g_plen] = 0;
+    if(g_plen && !strncmp(g_pbuf, "method return", 13)){
+        char before_tp[16]; long before_pos = g_s.position_ms; char before_st[24];
+        snprintf(before_tp, sizeof before_tp, "%s", g_s.transport); snprintf(before_st, sizeof before_st, "%s", g_s.status);
+        bsk_parser pp; memset(&pp, 0, sizeof pp);
+        bsk_poll_begin(&g_s);
+        for(char *l = g_pbuf; l && *l; ){
+            char *e = strchr(l, '\n');
+            if(e) *e = 0;
+            bsk_line(&g_s, &pp, l);
+            l = e ? e + 1 : NULL;
+        }
+        bsk_poll_end(&g_s, (long)now_ms());
+        DLOG("poll: stream %s%s, player %s, status %s%s, position %ld ms%s",
+             g_s.transport[0] ? g_s.transport : "(none)", strcmp(before_tp, g_s.transport) ? " (changed)" : "",
+             g_s.path[0] ? g_s.path : "(none)", g_s.status[0] ? g_s.status : "?", strcmp(before_st, g_s.status) ? " (changed)" : "",
+             g_s.position_ms, before_pos != g_s.position_ms ? "" : " (same)");
+    } else if(g_plen) DLOG("poll: no reply (%.80s)", g_pbuf);
+    return 1;
+}
 static void monitor_start(void){
     char sys[] = "--system";
-    char rule[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
-                  "arg0='org.bluez.MediaPlayer1'";
-    char rule_tp[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
-                     "arg0='org.bluez.MediaTransport1'";   /* the A2DP stream: State active / idle */
+    /* every object under /org/bluez (the player, the A2DP stream's State active / idle, the device), whatever its
+     * interface: 1.0.4 matched the player and the transport by arg0 only; the parser keeps what it follows and Debug
+     * Mode logs the rest */
+    char rule[] = "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez'";
     char rule_om[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'";   /* players come and go */
-    char *const argv[] = { "dbus-monitor", sys, rule, rule_tp, rule_om, NULL };
+    char rule_ba[] = "type='signal',path_namespace='/org/bluealsa'";   /* the stock player's BlueALSA (PCMAdded / Removed): logged only */
+    char *const argv[] = { "dbus-monitor", sys, rule, rule_om, rule_ba, NULL };
     g_mon.pid = spawn(DBUS_MONITOR, argv, &g_mon.fd);
-    memset(&g_mon.p, 0, sizeof g_mon.p); g_mon.len = 0;
+    memset(&g_mon.p, 0, sizeof g_mon.p); g_mon.len = 0; g_mon.raw = 1; g_mon.mlen = 0;
     if(g_mon.pid > 0) LOG("watching the phone's player (pid %d)", (int)g_mon.pid);
 }
 static void publish(void){
@@ -160,7 +238,7 @@ static void publish(void){
     if(playback_set_remote(PB_SRC_BTSINK, &r) == 0) g_published = 1;
 }
 static void go_inactive(void){
-    child_stop(&g_mon); child_stop(&g_q);
+    child_stop(&g_mon); child_stop(&g_q); child_stop(&g_poll);
     if(g_published){ playback_set_remote(PB_SRC_BTSINK, NULL); g_published = 0; }
     bsk_init(&g_s, NULL); g_queried[0] = 0; g_active = 0; g_phone = 0;
     LOG("off");
@@ -206,6 +284,9 @@ void btsink_tick(void){
     if(g_mon.fd >= 0 && child_read(&g_mon)){ LOG("the monitor ended: tried again in 30 s"); child_stop(&g_mon); }
     if(g_q.fd >= 0 && child_read(&g_q)) child_stop(&g_q);
     else if(g_q.pid > 0 && t - g_query_t > 5000) child_stop(&g_q);
+    if(g_poll.fd >= 0 && poll_read()) child_stop(&g_poll);
+    else if(g_poll.pid > 0 && t - g_poll_next > 4000) child_stop(&g_poll);   /* hung: started > 3 s ago */
+    if(g_poll.pid <= 0 && g_q.pid <= 0 && t >= g_poll_next){ g_poll_next = t + POLL_MS; poll_start(); }
     /* a player we know only from a signal: its whole state once */
     if(g_s.path[0] && strcmp(g_queried, g_s.path) && g_q.pid <= 0) query_start(g_s.path);
     if(strcmp(before, g_s.path)) LOG("player %s", g_s.path[0] ? g_s.path : "(none)");
@@ -218,8 +299,14 @@ void btsink_tick(void){
     }
     if(g_s.gen != g_seen_gen){
         g_seen_gen = g_s.gen;
-        LOG("%s: \"%s\" by \"%s\" (%s) %ld/%ld ms", g_s.status[0] ? g_s.status : "?", g_s.title, g_s.artist, g_s.album,
-            g_s.position_ms, g_s.duration_ms);
+        static char last[2 * BSK_TEXT + 48];
+        char cur[sizeof last];
+        snprintf(cur, sizeof cur, "%s\x1f%s\x1f%s\x1f%s", g_s.status, g_s.title, g_s.artist, g_s.transport);
+        if(strcmp(cur, last)){                 /* a Position alone (the poll's, every second while playing): Debug Mode only */
+            snprintf(last, sizeof last, "%s", cur);
+            LOG("%s: \"%s\" by \"%s\" (%s) %ld/%ld ms, stream %s", g_s.status[0] ? g_s.status : "?", g_s.title, g_s.artist,
+                g_s.album, g_s.position_ms, g_s.duration_ms, g_s.transport[0] ? g_s.transport : "?");
+        } else DLOG("position %ld ms (%s)", g_s.position_ms, g_s.status);
     }
     publish();
 }
