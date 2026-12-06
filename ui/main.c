@@ -4355,7 +4355,13 @@ static void cast_return_tick(const track_state_t *st){
         ipc_send_probe("02020008"); g_cast_return.probe_at = lv_tick_get() + 250;
     }
 }
-int ui_cast_phase(void){ if(g_sender_pending || aps_sender_active(&g_sender)) return g_sender.phase == APSS_RUNNING && ho_get(&g_ho) == HO_CASTING ? 2 : 1; return g_pickreq.pend ? 1 : ho_get(&g_ho) == HO_LOCAL ? 0 : ho_get(&g_ho) == HO_CASTING ? 2 : 1; }
+int ui_cast_phase(void){
+#ifdef DISKOS_HOST
+    if(getenv("DISKOS_PREVIEW_BEAM_PHASE")) return atoi(getenv("DISKOS_PREVIEW_BEAM_PHASE"));   /* preview: a Beam scene */
+#endif
+    if(g_sender_pending || aps_sender_active(&g_sender)) return g_sender.phase == APSS_RUNNING && ho_get(&g_ho) == HO_CASTING ? 2 : 1;
+    return g_pickreq.pend ? 1 : ho_get(&g_ho) == HO_LOCAL ? 0 : ho_get(&g_ho) == HO_CASTING ? 2 : 1;
+}
 static void ho_tick(const track_state_t *st, int playing);
 /* 16b: theme reload re-execs the UI, which drops the session without a media STOP. Ask the normal user-stop path to end it and pump the machine
  * (the same ho_tick the main loop runs) until it is LOCAL, for at most CAST_RELOAD_MS (the machine's own STOP wait is HO_STOP_MS = 4 s); then exec regardless. */
@@ -4960,7 +4966,7 @@ int main(int argc, char **argv){
         if(!strcmp(argv[1],"home"))    start = SCR_HOME;
         else if(!strcmp(argv[1],"library")) start = SCR_LIBRARY;
         else if(!strcmp(argv[1],"nowplaying")) start = SCR_NOWPLAYING;
-        else if(!strcmp(argv[1],"settings") || !strncmp(argv[1],"settings:",9)) start = SCR_SETTINGS;
+        else if(!strcmp(argv[1],"settings") || !strncmp(argv[1],"settings:",9) || !strcmp(argv[1],"ota") || !strcmp(argv[1],"about")) start = SCR_SETTINGS;
         else if(!strcmp(argv[1],"workmode")) start = SCR_WORKMODE;
         else if(!strcmp(argv[1],"search") || !strncmp(argv[1],"search:",7)) start = SCR_SEARCH;
         else if(!strcmp(argv[1],"quick")) start = SCR_QUICK;
@@ -4992,6 +4998,9 @@ int main(int argc, char **argv){
     if(argc>1 && !strncmp(argv[1],"cadence",7)){ cadence_open(); if(argv[1][7] == ':') cadence_ui_open_page(argv[1] + 8); }   /* cadence, cadence:sync|settings|link|songs */
 #ifdef DISKOS_HOST
     if(argc>1 && !strncmp(argv[1],"search:",7)) search_host_query(argv[1] + 7);   /* preview: Search with results */
+    if(argc>1 && !strcmp(argv[1],"ota")) system_check_update_open(0);   /* preview: the Update diskOS / Update ready row's tap */
+    if(argc>1 && !strcmp(argv[1],"about")) system_about_open(0);        /* preview: Device Info (the diskOS / Cadence version) */
+    if(argc>1 && !strncmp(argv[1],"beam:",5)){ void cast_ui_preview(int st, const char *name); cast_ui_preview(atoi(argv[1] + 5), "Living Room"); }   /* preview: the Beam picker in a fixed state (1 searching) */
 #endif
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 

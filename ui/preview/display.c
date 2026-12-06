@@ -105,7 +105,7 @@ static void flush_cb(lv_display_t *d, const lv_area_t *a, uint8_t *px){
 }
 
 /* ---- touch: the mouse, or the scripted input ---- */
-typedef struct { uint32_t at; int kind; int x1, y1, x2, y2; } step_t;   /* kind 0 tap, 1 drag */
+typedef struct { uint32_t at; int kind; int x1, y1, x2, y2; } step_t;   /* kind 0 tap, 1 drag, 2 hold (x2 = ms) */
 static step_t g_steps[32]; static int g_nsteps;
 static void parse_input(const char *s){
     while(s && *s && g_nsteps < 32){
@@ -114,6 +114,7 @@ static void parse_input(const char *s){
         if(sscanf(s, " %u %7s %d %d%n", &st.at, kind, &st.x1, &st.y1, &used) >= 4){
             st.kind = !strcmp(kind, "drag") ? 1 : !strcmp(kind, "hold") ? 2 : 0;
             if(st.kind == 1){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
+            if(st.kind == 2 && sscanf(s + used, " %d", &st.x2) != 1) st.x2 = 1000;
             g_steps[g_nsteps++] = st;
         }
         s = strchr(s, ';'); if(s) s++;
@@ -123,10 +124,10 @@ static void ptr_read(lv_indev_t *in, lv_indev_data_t *data){
     (void)in;
     if(g_nsteps){
         uint32_t t = tick_cb() - g_start; data->state = LV_INDEV_STATE_RELEASED; data->point.x = g_mx; data->point.y = g_my;
-        /* (hold: pressed for a second at one place, past LVGL's long-press time) */
+        /* (hold: pressed at one place for its given ms, 1000 by default: past LVGL's long-press time) */
         for(int i = 0; i < g_nsteps; i++){
             step_t *s = &g_steps[i];
-            uint32_t len = s->kind == 1 ? 300 : s->kind == 2 ? 1000 : 80;
+            uint32_t len = s->kind == 2 ? (uint32_t)s->x2 : s->kind ? 300 : 80;
             if(t >= s->at && t < s->at + len){
                 float k = s->kind == 1 ? (float)(t - s->at) / len : 0;
                 g_mx = s->x1 + (int)((s->x2 - s->x1) * k); g_my = s->y1 + (int)((s->y2 - s->y1) * k);
@@ -182,6 +183,7 @@ static void scan_cb(lv_timer_t *t){
     if(access("/usr/data/fiio/db/song.db", F_OK) == 0 || ++tries > 60){ lv_timer_delete(t); return; }
     if(!scanner_active() && scanner_start() == 0){ fprintf(stderr, "[preview] indexing the sample songs\n"); lv_timer_delete(t); }
 }
+void ui_header_probe(void);
 typedef struct { uint32_t at; char file[512]; } shot_t;
 static shot_t g_shots[24]; static int g_nshots;
 static void shots_cb(lv_timer_t *t){
@@ -208,6 +210,7 @@ static void parse_shots(const char *s){
 static void shot_cb(lv_timer_t *t){
     (void)t;
     lv_refr_now(NULL);
+    if(getenv("DISKOS_PREVIEW_HEADERS")) ui_header_probe();
     shot_now(getenv("DISKOS_PREVIEW_SHOT"));
     exit(0);
 }

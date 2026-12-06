@@ -177,6 +177,7 @@ static void list_msg_scanning(void){
     lv_label_set_text(t, "Scanning");
     lv_obj_set_style_text_color(t, TC(TEXT_MUTED), 0);
     lv_obj_set_style_text_font(t, TF(UI_14), 0);
+    if(ui_loader(row, 1, 0)) return;                 /* the theme's loader (Material) instead of the turning glyph */
     lv_obj_t *ic = lv_label_create(row);
     lv_label_set_text(ic, LV_SYMBOL_REFRESH);
     lv_obj_set_size(ic, 24, 24);

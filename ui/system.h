@@ -11,11 +11,14 @@
 #include <sys/types.h>
 
 #define SYS_UPDATE_PRODUCT   "SNOWSKY_DISC"
-/* Where diskOS looks for its own updates. Release builds use the public repo. A device-qualification build (never
- * shipped) may point at a test repo with EXTRA_CFLAGS -DDISKOS_OTA_REPO=\"owner/repo\", or at a GitHub-compatible
- * server (e.g. Forgejo) by overriding both SYS_GITHUB_LATEST and SYS_GITHUB_DOWNLOAD. */
+/* Where diskOS looks for its own updates: this fork's GitHub releases (tag dc-N.N.N, version.h; docs/OTA.md), signed
+ * with this fork's own root key (payload/diskos-root.pub.pem, baked into /etc/diskos-ota by the installer). Upstream
+ * (b0hemia/diskos) is never asked: its builds would replace this UI, and its key is not the one a Disc trusts.
+ * A test build may point at another repo with EXTRA_CFLAGS -DDISKOS_OTA_REPO=\"owner/repo\", or at a GitHub-compatible
+ * server (e.g. a local fake, Forgejo) by overriding SYS_GITHUB_LATEST and SYS_GITHUB_DOWNLOAD. An empty
+ * DISKOS_OTA_REPO turns the source off: the lookup and the download refuse before any network call (ota.c, system.c). */
 #ifndef DISKOS_OTA_REPO
-#define DISKOS_OTA_REPO      "b0hemia/diskos"
+#define DISKOS_OTA_REPO      "beedywool-vibecoded/diskos-cadence"
 #endif
 #ifndef SYS_GITHUB_LATEST
 #define SYS_GITHUB_LATEST    "https://api.github.com/repos/" DISKOS_OTA_REPO "/releases/latest"
@@ -74,6 +77,9 @@ void system_check_update_open(int v);
  * Cancellation retains the slot, drops late results and never joins running work. */
 int system_ota_check_auto(void);
 int system_ota_available(void); /* durable, newer, not explicitly dismissed */
+int system_ota_ready(char *ver, size_t n); /* 1 = a verified update is staged and updates are allowed: "Update ready" */
+const char *system_ota_row_label(void);  /* Settings > Device > Updates: "Update diskOS", "Downloading update" or "Update ready" */
+const char *system_ota_row_value(void);  /* its action: "Check", "View" or "Install" */
 void system_ota_auto_init(void);
 void system_ota_auto_poll(void);
 void system_ota_auto_changed(int v);

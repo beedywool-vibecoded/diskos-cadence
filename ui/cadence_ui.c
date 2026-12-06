@@ -394,9 +394,11 @@ static void list_build(void){
             g_nhdr++;
         }
     }
-    if(n <= 0)
+    if(n <= 0){
+        if(s.library_busy) ui_loader(list, 0, 0);       /* the library is on its way: the theme's loader (Material: the kit's shapes) */
         note(list, n < 0 ? "The library isn't ready yet." : s.library_busy ? "Updating the library." : "Nothing here yet.",
              TF(UI_16), TC(TEXT_SECONDARY));
+    }
     restyle(g_list_root);
     lv_obj_update_layout(list);
     if(g_total && !row_pool_start(&g_rows, list, g_total, LROW_H, LGAP, g_nhdr * (LROW_H + LGAP), (lv_obj_get_content_width(list) - ROW_W) / 2,
@@ -515,7 +517,11 @@ static void build_link(lv_obj_t *list, const cadence_status *s){
         lv_obj_set_size(b, 150, 40);
         return;
     }
-    if(s->link_phase == CAD_LINK_CHECKING){ note(list, "Checking the server...", TF(UI_18), TC(TEXT_PRIMARY)); return; }
+    if(s->link_phase == CAD_LINK_CHECKING){
+        ui_loader(list, 0, 0);                          /* the theme's loader, if it has one */
+        note(list, "Checking the server...", TF(UI_18), TC(TEXT_PRIMARY));
+        return;
+    }
     row(list, "Server", g_server_typed[0] ? g_server_typed : "Tap to type it", server_cb, NULL, "cadence.link.server", 1);
     switch_row(list, "Allow unencrypted", "LAN servers only", s->allow_http, http_cb, "cadence.link.http");
     if(s->link_phase == CAD_LINK_FAILED && s->link_error[0]) note(list, s->link_error, TF(UI_14), TC(STATUS_DANGER));

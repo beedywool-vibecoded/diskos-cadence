@@ -987,7 +987,7 @@ void ui_headers_fit(lv_obj_t *root){
     }
     lv_obj_update_layout(root);
     if(theme_kit()->title_placed) theme_kit()->title_placed(t);
-    int bottom = lv_obj_get_y(t) + lv_obj_get_height(t) + 8, first = 360;
+    int bottom = lv_obj_get_y(t) - lv_obj_get_style_translate_y(t, 0) + lv_obj_get_height(t) + 8, first = 360, first_list = 360;
     for(uint32_t i = 0; i < n; i++){
         lv_obj_t *o = lv_obj_get_child(root, i);
         if(o == t || o == back || lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) continue;
@@ -996,8 +996,16 @@ void ui_headers_fit(lv_obj_t *root){
         header_body_t *b = header_body(o, 0);
         int y = lv_obj_get_y(o) - (b ? b->shift : 0);
         if(y >= 64 && y < 320 && lv_obj_get_width(o) < 350 && y < first) first = y;
+        if(y >= 64 && y < 320 && lv_obj_get_width(o) < 350 && lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE)
+           && lv_obj_get_scroll_dir(o) == LV_DIR_VER && lv_obj_get_height(o) + (b ? b->shrink : 0) >= 150 && y < first_list) first_list = y;
     }
     int shift = bottom > first ? bottom - first : 0;
+    /* header_snap (Material): a list that is the first thing under a one-line header, placed lower by its screen (Audio
+     * Source at 100, the panels at 76), comes up to the same gap as every other page (the shrink below grows it by as
+     * much, so it still reaches the bottom) */
+    if(theme_kit()->header_snap && !shift && first_list == first && first < 320 && first > bottom
+       && lv_obj_get_y(t) - lv_obj_get_style_translate_y(t, 0) == 32)
+        shift = bottom - first;
     for(uint32_t i = 0; i < n; i++){
         lv_obj_t *o = lv_obj_get_child(root, i);
         if(o == t || o == back) continue;
@@ -1006,16 +1014,18 @@ void ui_headers_fit(lv_obj_t *root){
         header_body_t *b = header_body(o, 0);
         int y = lv_obj_get_y(o) - (b ? b->shift : 0);
         if(y < 64 || y >= 320 || lv_obj_get_width(o) >= 350) continue;
-        if(!shift && !b) continue;
+        int seen_h = lv_obj_get_height(o);
+        int h = seen_h + (b && seen_h == b->height ? b->shrink : 0);
+        int list = lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE) && lv_obj_get_scroll_dir(o) == LV_DIR_VER && h >= 150;
+        int sh = shift < 0 && !list ? 0 : shift;        /* header_snap moves only the lists up */
+        if(!sh && !b) continue;
         if(!b) b = header_body(o, 1);
         if(!b) continue;
-        int ty = lv_obj_get_style_translate_y(o, 0) - b->shift + shift;
+        int ty = lv_obj_get_style_translate_y(o, 0) - b->shift + sh;
         if(lv_obj_get_style_translate_y(o, 0) != ty) lv_obj_set_style_translate_y(o, ty, 0);
-        int seen_h = lv_obj_get_height(o);
-        int h = seen_h + (seen_h == b->height ? b->shrink : 0);
-        int shrink = lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE) && lv_obj_get_scroll_dir(o) == LV_DIR_VER && h >= 150 ? shift : 0;
+        int shrink = list ? sh : 0;
         if(seen_h != h - shrink) lv_obj_set_height(o, h - shrink);
-        b->shift = shift; b->shrink = shrink; b->height = h - shrink;
+        b->shift = sh; b->shrink = shrink; b->height = h - shrink;
     }
 }
 lv_obj_t *ui_header_cb(lv_obj_t *root, const char *title, lv_event_cb_t back_cb){
@@ -1069,6 +1079,9 @@ lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t ba
     return t;
 }
 lv_obj_t *ui_header(lv_obj_t *root, const char *title){ return ui_header_cb(root, title, NULL); }
+lv_obj_t *ui_loader(lv_obj_t *parent, int small, int contained){
+    return theme_kit()->loader ? theme_kit()->loader(parent, small, contained) : NULL;
+}
 lv_obj_t *kit_edge_header(lv_obj_t *root, const char *title, lv_event_cb_t back_cb);
 void ui_back_glyph(lv_obj_t *label){   /* the edge Back's face: the theme's text, else the arrow icon */
     const char *t = theme_kit()->back_text;
@@ -1077,6 +1090,7 @@ void ui_back_glyph(lv_obj_t *label){   /* the edge Back's face: the theme's text
     lv_obj_set_style_text_color(label, TC(TEXT_PRIMARY), 0);
 }
 int ui_edge_nav(void){   /* 1 = this theme puts Back on the screen's left edge (screens with their own headers follow) */
+    if(!strcmp(theme_kit()->id, "m3e")) return 0;            /* Material: Default's header geometry, Back at the top */
     return theme_kit()->header != theme_kit_default.header || theme_trait(THEME_TRAIT_DOT_TITLES);
 }
 /* The edge header (themes): the title across the top in the theme's header face and case, Back as an arrow on the
@@ -3993,3 +4007,34 @@ int ui_volume_hit(int x, int y){
     return g_vol_panel && lv_obj_is_valid(g_vol_panel) && !lv_obj_has_flag(g_vol_panel, LV_OBJ_FLAG_HIDDEN) &&
            lv_obj_hit_test(g_vol_panel, &p);
 }
+
+#ifdef DISKOS_HOST
+/* host preview: where the header parts are (DISKOS_PREVIEW_HEADERS=1 logs them with every screenshot) */
+static int g_probe_tb = -1;
+static void probe_walk(lv_obj_t *o, int depth, int *first_y, int title_bottom){
+    uint32_t n = lv_obj_get_child_count(o);
+    for(uint32_t i = 0; i < n; i++){
+        lv_obj_t *c = lv_obj_get_child(o, (int32_t)i);
+        if(lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_area_t a; lv_obj_get_coords(c, &a);
+        int back = 0;
+        for(uint32_t k = 0; k < lv_obj_get_event_count(c); k++)
+            if(lv_event_dsc_get_cb(lv_obj_get_event_dsc(c, k)) == header_back_deleted) back = 1;
+        if(title_bottom < 0){
+            if(back) fprintf(stderr, "[hdr] back x=%d..%d y=%d..%d cy=%.1f\n", (int)a.x1, (int)a.x2, (int)a.y1, (int)a.y2, (a.y1 + a.y2) / 2.0);
+            if(lv_obj_get_user_data(c) == (void *)&theme_title_tag || (lv_obj_check_type(c, &lv_label_class) && lv_obj_get_style_text_font(c, 0) == TF(HEADER)))
+                g_probe_tb = a.y2, fprintf(stderr, "[hdr] title '%s' x=%d..%d y=%d..%d lh=%d\n", lv_label_get_text(c), (int)a.x1, (int)a.x2, (int)a.y1, (int)a.y2,
+                        (int)lv_font_get_line_height(lv_obj_get_style_text_font(c, 0)));
+        } else if(!back && lv_obj_has_flag(c, LV_OBJ_FLAG_CLICKABLE) && a.y1 > title_bottom && a.y1 < 300 && a.y1 < *first_y
+                  && lv_obj_get_width(c) >= 60 && lv_obj_get_height(c) >= 30 && !lv_obj_has_flag(c, LV_OBJ_FLAG_SCROLLABLE))
+            *first_y = a.y1;
+        if(depth < 6) probe_walk(c, depth + 1, first_y, title_bottom);
+    }
+}
+void ui_header_probe(void){
+    int first = 999;
+    probe_walk(lv_screen_active(), 0, &first, -1);
+    if(g_probe_tb >= 0){ probe_walk(lv_screen_active(), 0, &first, g_probe_tb); fprintf(stderr, "[hdr] first_row y=%d gap=%d\n", first, first - g_probe_tb); }
+    g_probe_tb = -1;
+}
+#endif

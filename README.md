@@ -96,8 +96,9 @@
   now-playing and weather overlays.
 - [Network settings](docs/TOUR.md#settings-network) can rename the Disc and its Bluetooth name,
   and give paired devices nicknames. The Disc's network name needs a full flash of 1.2.2 or later.
-- Settings > Device > Automatic Update Checks (off by default) announces new releases; it never
-  installs anything without your tap.
+- Settings > Device > Automatic Update Checks (on by default in this fork) downloads a newer signed release of
+  this fork in the background on Wi-Fi, then shows "Update ready"; it never installs anything without your
+  tap on Install ([docs/OTA.md](docs/OTA.md)).
 - Swipe up from the bottom edge of the screen to go straight Home.
 - [Updates and startup](docs/TOUR.md#updates-startup-and-power) explain keyed app updates and boot behavior.
 - [Stock UI choices](docs/TOUR.md#safety-and-stock-ui) give you an interface fallback; [restore](docs/INSTALL.md#restore-stock-and-recover) removes the diskOS image.

@@ -1,0 +1,7 @@
+diskos-update-v1
+component=mq_ui
+epoch=8
+version=1.2.3
+size=6599064
+sha256=059c03c96b68c49e96b66cc3a34457da6c092a24ab154f812672f69ff8dde3c3
+channel=stable

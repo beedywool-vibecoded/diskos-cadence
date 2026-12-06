@@ -7,6 +7,7 @@
 #include "ota.h"
 #include "system.h"
 #include "config.h"
+#include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -135,10 +136,16 @@ int ota_assets_ok(const char *json){
     return 1;
 }
 
-/* Strict version grammar: [v]N.N.N, each 1-5 digits, nothing before or after. */
+/* Strict version grammar: N.N.N, each 1-5 digits, nothing before or after. A release tag (allow_v) must carry this
+ * fork's prefix (version.h CADENCE_TAG_PREFIX, "dc-"): upstream's vN.N.N tags (also present in the fork's repository)
+ * are never a release here. */
 int ota_ver_parse(const char *s, int allow_v, int v[3]){
     if(!s) return -1;
-    if(allow_v && *s == 'v') s++;
+    if(allow_v){
+        size_t pl = strlen(CADENCE_TAG_PREFIX);
+        if(strncmp(s, CADENCE_TAG_PREFIX, pl) != 0) return -1;
+        s += pl;
+    }
     for(int i = 0; i < 3; i++){
         int n = 0, d = 0;
         while(isdigit((unsigned char)*s) && d < 5){ n = n * 10 + (*s - '0'); s++; d++; }
@@ -307,6 +314,7 @@ int ota_fetch_release(const ota_paths_t *p, char *tag, size_t n, int *has_bundle
 
 int ota_fetch_release_cancel(const ota_paths_t *p, char *tag, size_t n, int *has_bundle, const _Atomic int *cancel){
     if(has_bundle) *has_bundle = 0;
+    if(!DISKOS_OTA_REPO[0]) return -1;                       /* system.h: no update source in this build */
     if(atomic_flag_test_and_set(&fetch_busy)) return -1;
     pthread_once(&fetch_reaper_once, fetch_reaper_init);
     if(!fetch_reaper_ok || atomic_load(&fetch_deferred)){
@@ -601,12 +609,13 @@ static int sha_rejected(int ufd, const char *sha){
 int ota_stage(const ota_paths_t *p, const char *running, const char *tag, ota_prog_t *pg){
     char kep[16], uep[16], path[300];
     atomic_store(&pg->done, 0); atomic_store(&pg->total, 0); atomic_store(&pg->phase, 1); pg->need_free = 0; pg->version[0] = 0;
+    if(!DISKOS_OTA_REPO[0]) return OTA_E_UNSUPPORTED;        /* system.h: no update source in this build */
 
     if(!ota_supported(p)) return OTA_E_UNSUPPORTED;
     if(read_epochs(p, kep, uep, sizeof kep) != 0) return OTA_E_UNSUPPORTED;
     int tv[3];
     if(ota_ver_parse(running, 0, tv) != 0) return OTA_E_OLDER;
-    if(ota_ver_parse(tag, 1, tv) != 0) return OTA_E_BAD;                       /* the whole tag must be vN.N.N */
+    if(ota_ver_parse(tag, 1, tv) != 0) return OTA_E_BAD;                       /* the whole tag must be dc-N.N.N */
     if(ota_ver_cmp(running, 0, tag, 1) != -1) return OTA_E_OLDER;              /* only strictly newer */
     int64_t fr = ota_free_bytes(p->data_root);
     if(fr < OTA_MARGIN){ pg->need_free = OTA_MARGIN; return OTA_E_SPACE; }

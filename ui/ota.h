@@ -54,7 +54,7 @@ static inline int ota_begin_commit(ota_prog_t *pg){
 }
 
 int  ota_asset_name(int i, const char **asset, const char **local);   /* the six bundle files; 0 ok */
-int  ota_ver_parse(const char *s, int allow_v, int v[3]);              /* strict [v]N.N.N, whole string; 0 ok */
+int  ota_ver_parse(const char *s, int allow_v, int v[3]);              /* strict N.N.N (allow_v: the tag, dc-N.N.N), whole string; 0 ok */
 int  ota_ver_cmp(const char *a, int a_v, const char *b, int b_v);     /* -1, 0, 1, or -2 if either is not strict */
 int  ota_assets_ok(const char *json);                                 /* 1 = all six assets are listed in the release JSON */
 int  ota_fetch_release(const ota_paths_t *p, char *tag, size_t n, int *has_bundle);   /* blocking; 0 ok */

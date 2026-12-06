@@ -124,6 +124,15 @@ static lv_obj_t *first_label(lv_obj_t *o){
     for(uint32_t i = 0; i < n; i++){ lv_obj_t *c = lv_obj_get_child(o, (int32_t)i); if(lv_obj_check_type(c, &lv_label_class)) return c; }
     return NULL;
 }
+static int has_clickable_child(lv_obj_t *o){
+    uint32_t n = lv_obj_get_child_count(o);
+    for(uint32_t i = 0; i < n; i++){
+        lv_obj_t *c = lv_obj_get_child(o, (int32_t)i);
+        if(!lv_obj_check_type(c, &lv_label_class) && lv_obj_has_flag(c, LV_OBJ_FLAG_CLICKABLE) && lv_obj_get_event_count(c) > 0)
+            return 1;
+    }
+    return 0;
+}
 static kit_role_t classify(lv_obj_t *o, kit_role_t parent_role, int is_root, int on_top){
     const lv_obj_class_t *c = lv_obj_get_class(o);
     /* a shared dialog's parts are known by identity (ui_dialog.h), whatever their size or ancestry: the panel is a
@@ -163,8 +172,13 @@ static kit_role_t classify(lv_obj_t *o, kit_role_t parent_role, int is_root, int
     if(lv_obj_has_flag(o, LV_OBJ_FLAG_CLICKABLE) && lv_obj_get_event_count(o) > 0){
         lv_obj_t *l = first_label(o);
         if(w >= 200 && h >= 34 && h <= 90 && l) return KIT_ROW;
-        if(l && is_glyph(lv_label_get_text(l))) return KIT_ICON_BUTTON;
-        if(l) return KIT_BUTTON;
+        /* a list or page that holds tappable rows of its own (Settings' pages: section labels between the rows) is
+         * not a button, though it is clickable for its scroll and gesture callbacks: styled as one it turned into a
+         * big pressed pill that squished whenever empty space between the rows was touched */
+        if(l && !has_clickable_child(o)){
+            if(is_glyph(lv_label_get_text(l))) return KIT_ICON_BUTTON;
+            return KIT_BUTTON;
+        }
     }
     /* a filled container on the top layer (a dialog's panel inside its dimmer) is part of a popup: it stays a solid
      * window in every theme, where a flat-list theme draws the cards of a screen as bare text */
