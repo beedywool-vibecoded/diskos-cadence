@@ -63,7 +63,7 @@ static void cadence_row_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLI
 static const lv_font_t *note_font(void){
     lv_font_glyph_dsc_t g;
     const lv_font_t *f = TF(ICON_28);
-    return lv_font_get_glyph_dsc(f, &g, 0xF001, 0) && g.box_w ? f : &lv_font_montserrat_28;
+    return lv_font_get_glyph_dsc(f, &g, 0xF001, 0) && g.box_w ? f : TF(UI_28);   /* UI faces fall back to LVGL symbols */
 }
 static void settings_row_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_show(SCR_SETTINGS); }
 
