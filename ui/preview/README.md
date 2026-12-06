@@ -55,7 +55,7 @@ The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
   files inside the sandbox can be executed, `system()`/`popen()` start nothing, sockets are refused (no Wi-Fi, weather,
   Cast or AirPlay traffic), `kill()` reaches only the preview's own children, and mount/reboot/clock changes are refused.
   The preview never touches `/dev`, `/sys`, `/usr/data` or USB devices on the PC.
-- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and ten short silent songs (FLAC and MP3, one without a cover, one with a long title)
+- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and thirty short silent songs (FLAC and MP3; the edge cases: a long title, songs and albums without a cover, a fourteen-track album whose title and artist are too long for any line)
   with generated covers, all made locally. The UI's own scanner indexes them into `song.db`, and the preview build of
   `diskos-artdec` decodes their covers, as on the Disc.
 - `fake_sh.c` is the sandbox's `/bin/sh`: it runs nothing and only answers the boot check on the player's

@@ -6,7 +6,7 @@
     python3 mksandbox.py <root>
 
 <root> becomes the UI's "/" (preview/host_shim.c). It gets:
-  tmp/sdcard/Music/...   ten short silent songs (FLAC and MP3) with real tags and an embedded cover (all but one),
+  tmp/sdcard/Music/...   thirty short silent songs (FLAC and MP3) with real tags and an embedded cover (most of them),
                          generated here (ffmpeg for the audio, Pillow for the covers): no copyrighted material
   preview/songs.tsv      the same songs for preview/fake_player.c (path, title, artist, album, ms, id)
   etc/product_version/version.in, proc/mounts, proc/asound/..., sys/class/... : a V2.57 Disc with the card mounted
@@ -33,7 +33,21 @@ SONGS = [
     ('Somewhere Between the Lighthouse and the Long Way Home', 'Kestrel Bloom', 'Greenhouse', 262, 'tiles', 'mp3'),
     ('Untitled Demo', 'Mira Sol', 'Tape Sketches', 158, None, 'flac'),
 ]
-COVERS = 2   # the cover generator's version: a sandbox made with older covers is remade (songs, covers, database)
+# The Library's edge cases (after the ten above, so DISKOS_PREVIEW_TRACK numbers stay): an album and an artist too long
+# for any line, with fourteen tracks and long titles, and albums without a cover. Short songs: only the tags matter.
+LONG_ARTIST = 'The Extraordinary Northern Lights Philharmonic Orchestra and Friends'
+LONG_ALBUM = 'Songs From the Very Long Road Between Two Quiet Cities (Deluxe Anniversary Edition)'
+SONGS += [(t, LONG_ARTIST, LONG_ALBUM, 20 + 3 * i, None if i % 5 == 4 else 'bands', 'flac') for i, t in enumerate((
+    'Overture for the Morning Train Leaving the Station Before Dawn', 'Second Movement', 'A Letter Never Sent',
+    'The Waltz of the Lamplighters on the Old Bridge in Winter', 'Interlude', 'Harbour Lights',
+    'Everything We Said on the Way Home When the Radio Stopped Working', 'Small Hours', 'Northbound',
+    'Reprise: The Long Road', 'Coda', 'Bonus Track (Live at the Town Hall, Recorded in One Take)', 'Outro',
+    'Hidden Track'))]
+SONGS += [(t, a, al, 25, None, 'mp3') for t, a, al in (
+    ('Rain on Tin', 'Harbour Choir', 'Field Recordings Vol. 2', ), ('Wind Chimes', 'Harbour Choir', 'Field Recordings Vol. 2'),
+    ('Kettle', 'Oslo Basement Tapes', 'Kitchen Demos'), ('Zebra Crossing', 'Zed Avenue', 'Zigzag'),
+    ('Anthem', 'Bright Signal', 'Antenna'), ('Quiet', 'Bright Signal', 'Quartz Hours'))]
+COVERS = 3   # the sandbox's version: a sandbox made with older covers or fewer songs is remade (songs, covers, database)
 
 
 def cover(path, style):
@@ -131,7 +145,7 @@ def main():
             cover(art, style)
         d = os.path.join(music, artist, album)
         os.makedirs(d, exist_ok=True)
-        name = '%02d %s.%s' % (track[album], title.replace('&', 'and'), fmt)
+        name = '%02d %s.%s' % (track[album], title.replace('&', 'and').replace(':', ''), fmt)
         f = os.path.join(d, name)
         if not os.path.exists(f):
             song_file(f, title, artist, album, track[album], sec, art, fmt)
