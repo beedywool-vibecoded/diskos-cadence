@@ -55,6 +55,7 @@ them (the `diskos-cadence-release version=... epoch=...;` marker in `mq_ui`).
 | Root public key | `payload/diskos-root.pub.pem` (committed) | Baked into every image the installer builds without `--no-ota` as `/etc/diskos-ota/root.pub.pem`. |
 | Leaf private key | `~/.local/share/diskos-cadence-ota/leaf1.key.pem` | Signs each release's manifest. |
 | Leaf authorization | `~/.local/share/diskos-cadence-ota/leaf1.keyauthz` (+ `.sig`) | Made once by the root key; shipped with every release. |
+| Release assets made so far | `~/.local/share/diskos-cadence-ota/releases/dc-1.0.0/` | The dry run of the flashed baseline (`payload/mq_ui` of commit "payload: the UI with Cadence, the Material fixes and this fork's own updates"), not published. |
 
 The folder is mode 700 and every file in it 600. P-256 (prime256v1) keys, SHA-256 signatures.
 
