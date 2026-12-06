@@ -8,8 +8,8 @@
  * released on GitHub as tag dc-<CADENCE_VERSION> with a manifest carrying the same version and CADENCE_EPOCH.
  * tools/ota-release.sh reads both from here and checks the built mq_ui carries them (CADENCE_RELEASE_MARKER).
  * Every release: bump CADENCE_VERSION and add 1 to CADENCE_EPOCH (docs/OTA.md). */
-#define CADENCE_VERSION "1.0.3"
-#define CADENCE_EPOCH 4
+#define CADENCE_VERSION "1.0.4"
+#define CADENCE_EPOCH 5
 #define CADENCE_TAG_PREFIX "dc-"
 #define CADENCE_STR_(x) #x
 #define CADENCE_STR(x) CADENCE_STR_(x)

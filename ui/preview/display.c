@@ -106,7 +106,7 @@ static void flush_cb(lv_display_t *d, const lv_area_t *a, uint8_t *px){
 }
 
 /* ---- touch: the mouse, or the scripted input ---- */
-typedef struct { uint32_t at; int kind; int x1, y1, x2, y2; } step_t;   /* kind 0 tap, 1 drag, 2 hold (x2 = ms) */
+typedef struct { uint32_t at; int kind; int x1, y1, x2, y2, ms; } step_t;   /* kind 0 tap, 1 drag (ms: its length, 300 by default), 2 hold (x2 = ms) */
 static step_t g_steps[32]; static int g_nsteps;
 static void parse_input(const char *s){
     while(s && *s && g_nsteps < 32){
@@ -114,7 +114,8 @@ static void parse_input(const char *s){
         int used = 0;
         if(sscanf(s, " %u %7s %d %d%n", &st.at, kind, &st.x1, &st.y1, &used) >= 4){
             st.kind = !strcmp(kind, "drag") ? 1 : !strcmp(kind, "hold") ? 2 : !strcmp(kind, "key") ? 3 : 0;   /* key: "<ms> key <char> 0" */
-            if(st.kind == 1){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
+            if(st.kind == 1){ int u2 = 0, u3 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2;
+                              if(sscanf(s + used, " %d%n", &st.ms, &u3) == 1) used += u3; else st.ms = 0; }
             if(st.kind == 2 && sscanf(s + used, " %d", &st.x2) != 1) st.x2 = 1000;
             g_steps[g_nsteps++] = st;
         }
@@ -129,7 +130,7 @@ static void ptr_read(lv_indev_t *in, lv_indev_data_t *data){
         for(int i = 0; i < g_nsteps; i++){
             step_t *s = &g_steps[i];
             if(s->kind == 3){ if(t >= s->at && !s->y2){ s->y2 = 1; fake_player_key(s->x1); } continue; }   /* a Disc button, once */
-            uint32_t len = s->kind == 2 ? (uint32_t)s->x2 : s->kind ? 300 : 80;
+            uint32_t len = s->kind == 2 ? (uint32_t)s->x2 : s->kind ? (s->ms > 0 ? (uint32_t)s->ms : 300) : 80;
             if(t >= s->at && t < s->at + len){
                 float k = s->kind == 1 ? (float)(t - s->at) / len : 0;
                 g_mx = s->x1 + (int)((s->x2 - s->x1) * k); g_my = s->y1 + (int)((s->y2 - s->y1) * k);
@@ -193,6 +194,7 @@ static void scan_cb(lv_timer_t *t){
     if(!scanner_active() && scanner_start() == 0){ fprintf(stderr, "[preview] indexing the sample songs\n"); lv_timer_delete(t); }
 }
 void ui_header_probe(void);
+void ui_glyph_probe(void);
 typedef struct { uint32_t at; char file[512]; } shot_t;
 static shot_t g_shots[24]; static int g_nshots;
 static void shots_cb(lv_timer_t *t){
@@ -200,7 +202,7 @@ static void shots_cb(lv_timer_t *t){
     int left = 0;
     for(int i = 0; i < g_nshots; i++){
         if(!g_shots[i].file[0]) continue;
-        if(now >= g_shots[i].at){ lv_refr_now(NULL); shot_now(g_shots[i].file); fprintf(stderr, "[preview] shot %s\n", g_shots[i].file); g_shots[i].file[0] = 0; }
+        if(now >= g_shots[i].at){ lv_refr_now(NULL); fprintf(stderr, "[preview] shot %s\n", g_shots[i].file); if(getenv("DISKOS_PREVIEW_GLYPHS")) ui_glyph_probe(); shot_now(g_shots[i].file); g_shots[i].file[0] = 0; }
         else left++;
     }
     if(!left){ lv_timer_delete(t); exit(0); }
@@ -220,6 +222,7 @@ static void shot_cb(lv_timer_t *t){
     (void)t;
     lv_refr_now(NULL);
     if(getenv("DISKOS_PREVIEW_HEADERS")) ui_header_probe();
+    if(getenv("DISKOS_PREVIEW_GLYPHS")) ui_glyph_probe();
     shot_now(getenv("DISKOS_PREVIEW_SHOT"));
     exit(0);
 }

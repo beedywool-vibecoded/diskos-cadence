@@ -164,9 +164,10 @@ typedef struct theme_kit {
     void (*row_decor)(lv_obj_t *row, lv_obj_t *title); /* true list row; decoration cannot own input */
     void (*quicksettings)(const qs_parts_t *p);   /* drawer layout (after each build) */
     void (*qs_tile)(lv_obj_t *tile, lv_obj_t *glyph, lv_obj_t *cap, int on, int toggle);   /* paint a tile lit / unlit (toggle: 0 = a one-shot action) */
-    /* the drawer's player row (a pill above the brightness bar that opens Now Playing): icon, one scrolling line, the
-     * small play state; loaded 0 = nothing to open (shown dimmed); NULL = quicksettings.c's own colours and glyphs */
-    void (*qs_player)(lv_obj_t *pill, lv_obj_t *icon, lv_obj_t *text, lv_obj_t *state, int loaded, int playing);
+    /* the drawer's player tab (a small icon-only button above the brightness bar that opens Now Playing): paint the tab
+     * (the foot takes its colour after), set the icon's glyph, font and colour; loaded 0 = nothing to open (dimmed).
+     * quicksettings.c centres the icon on its ink afterwards. NULL = quicksettings.c's own colours and glyph */
+    void (*qs_player)(lv_obj_t *tab, lv_obj_t *foot, lv_obj_t *icon, int loaded, int playing);
     void (*saver)(const saver_parts_t *p);    /* screensaver touches (after each relayout) */
     void (*saver_clock)(const char *t);       /* the screensaver's time changed (a theme drawing its own clock) */
     void (*pass_end)(void);                   /* after a styling pass: work that needs the whole of a list at once */

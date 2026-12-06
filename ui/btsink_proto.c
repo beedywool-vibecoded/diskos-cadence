@@ -52,6 +52,35 @@ static void apply_num(bsk_state *s, const char *key, long v){
     if(!strcmp(key, "Duration")){ if(s->duration_ms != v){ s->duration_ms = v; s->gen++; } }
     else if(!strcmp(key, "Position")){ s->position_ms = v; s->pos_gen++; s->gen++; }
 }
+/* what an object path is: a player (…/playerN), the A2DP stream (…/fdN, …/sepN/fdN), a device (…/dev_XX) */
+static int path_kind(const char *v){
+    const char *q = strstr(v, "/player");
+    if(q) return strchr(q + 1, '/') ? BSK_K_NONE : BSK_K_PLAYER;   /* the player itself, not a folder or an item under it */
+    q = strstr(v, "/fd");
+    if(q && !strchr(q + 1, '/')) return BSK_K_TRANSPORT;
+    q = strstr(v, "/dev_");
+    if(q && !strchr(q + 1, '/')) return BSK_K_DEVICE;
+    return BSK_K_NONE;
+}
+static const char *kind_iface(int k){
+    return k == BSK_K_PLAYER ? "org.bluez.MediaPlayer1" : k == BSK_K_TRANSPORT ? "org.bluez.MediaTransport1" :
+           k == BSK_K_DEVICE ? "org.bluez.Device1" : "";
+}
+/* the player went away (the phone dropped it, or addresses another one that has not reported yet) */
+static void player_gone(bsk_state *s){
+    s->path[0] = s->title[0] = s->artist[0] = s->album[0] = s->status[0] = s->name[0] = 0;
+    s->duration_ms = s->position_ms = 0; s->have_track = 0; s->gen++;
+}
+static void device_str(bsk_state *s, const char *path, const char *key, const char *v){
+    if(strcmp(key, "Alias") && strcmp(key, "Name")) return;
+    int slot = -1;
+    for(int i = 0; i < BSK_DEVS; i++) if(!strcmp(s->dev[i].path, path)){ slot = i; break; }
+    if(slot < 0) for(int i = 0; i < BSK_DEVS; i++) if(!s->dev[i].path[0]){ slot = i; break; }
+    if(slot < 0) slot = 0;
+    if(strcmp(s->dev[slot].path, path)){ cp(s->dev[slot].path, sizeof s->dev[slot].path, path); s->dev[slot].alias[0] = 0; }
+    if(!strcmp(key, "Name") && s->dev[slot].alias[0]) return;   /* the Alias (the user's name for it) wins */
+    if(strcmp(s->dev[slot].alias, v)){ cp(s->dev[slot].alias, sizeof s->dev[slot].alias, v); s->gen++; }
+}
 void bsk_line(bsk_state *s, bsk_parser *p, const char *line){
     const char *l = skip_ws(line);
     /* a new message */
@@ -65,13 +94,18 @@ void bsk_line(bsk_state *s, bsk_parser *p, const char *line){
                 size_t n = strcspn(a, "; ");
                 if(n >= sizeof p->path) n = sizeof p->path - 1;
                 memcpy(p->path, a, n); p->path[n] = 0;
-                if(!strstr(p->path, "/player")) p->path[0] = 0;
+                p->kind = path_kind(p->path);
+                if(!p->kind) p->path[0] = 0;
                 p->first_string = 1;
+            } else if(strstr(l, "member=InterfacesAdded")){
+                p->msg_ok = 1;                            /* like GetManagedObjects: an object path, then its properties */
+            } else if(strstr(l, "member=InterfacesRemoved")){
+                p->removed = 1;
             }
         } else if(!strncmp(l, "method return", 13)) {
             /* a GetAll reply carries no path: it is about the player we asked (s->path), if any; GetManagedObjects names
              * each object with an `object path` line */
-            if(s->path[0]) cp(p->path, sizeof p->path, s->path);
+            if(s->path[0]){ cp(p->path, sizeof p->path, s->path); p->kind = BSK_K_PLAYER; }
             p->msg_ok = 1;
         }
         return;
@@ -79,18 +113,24 @@ void bsk_line(bsk_state *s, bsk_parser *p, const char *line){
     if(!p->in_msg) return;
     if(!strncmp(l, "object path ", 12)){
         char v[BSK_PATH]; quoted(l, v, sizeof v);
-        const char *q = strstr(v, "/player");
-        /* the player itself, not an object under it (a folder, an item) */
-        cp(p->path, sizeof p->path, q && !strchr(q + 1, '/') ? v : "");
+        int k = path_kind(v);
+        if(p->removed){                                   /* InterfacesRemoved: the object (or one interface of it) went */
+            if(k == BSK_K_PLAYER && !strcmp(v, s->path)) player_gone(s);
+            else if(k == BSK_K_TRANSPORT && !strcmp(v, s->tp_path)){ s->transport[0] = 0; s->gen++; }
+            p->in_msg = 0;
+            return;
+        }
+        cp(p->path, sizeof p->path, k ? v : "");
+        p->kind = k;
         p->msg_ok = 1;
         return;
     }
     if(!strncmp(l, "dict entry(", 11)){ p->expect_key = 1; return; }
     if(!strncmp(l, "string ", 7)){
         char v[BSK_TEXT]; quoted(l, v, sizeof v);
-        if(p->first_string){                              /* the signal's interface */
+        if(p->first_string){                              /* the signal's interface: the path's own */
             p->first_string = 0;
-            p->msg_ok = !strcmp(v, "org.bluez.MediaPlayer1");
+            p->msg_ok = p->kind && !strcmp(v, kind_iface(p->kind));
             return;
         }
         if(p->expect_key){ cp(p->key, sizeof p->key, v); p->expect_key = 0; }
@@ -99,16 +139,32 @@ void bsk_line(bsk_state *s, bsk_parser *p, const char *line){
     if(!strncmp(l, "variant", 7)){
         p->expect_key = 0;
         if(!p->msg_ok || !p->path[0] || !p->key[0]) return;
-        if(strcmp(s->path, p->path)){                    /* another player (a second phone, a new object): follow it */
-            char keep[BSK_PATH]; cp(keep, sizeof keep, p->path);
-            bsk_state fresh; memset(&fresh, 0, sizeof fresh);
-            fresh.gen = s->gen + 1; fresh.pos_gen = s->pos_gen;
-            *s = fresh; cp(s->path, sizeof s->path, keep);
-        }
         const char *v = skip_ws(l + 7);
+        if(p->kind == BSK_K_TRANSPORT){                   /* the stream: its State only */
+            if(!strcmp(p->key, "State") && !strncmp(v, "string ", 7)){
+                char t[24]; quoted(v, t, sizeof t);
+                if(strcmp(s->transport, t) || strcmp(s->tp_path, p->path)){
+                    cp(s->transport, sizeof s->transport, t); cp(s->tp_path, sizeof s->tp_path, p->path); s->gen++;
+                }
+            }
+            return;
+        }
+        if(p->kind == BSK_K_DEVICE){
+            if(!strncmp(v, "string ", 7)){ char t[BSK_TEXT]; quoted(v, t, sizeof t); device_str(s, p->path, p->key, t); }
+            return;
+        }
+        if(p->kind != BSK_K_PLAYER) return;
+        if(strcmp(s->path, p->path)){                    /* another player (a second phone, a new object): follow it */
+            bsk_state keep = *s;                          /* the stream, the names and the view's memory stay */
+            memset(s, 0, sizeof *s);
+            s->gen = keep.gen + 1; s->pos_gen = keep.pos_gen; s->track_gen = keep.track_gen;
+            memcpy(s->transport, keep.transport, sizeof s->transport); memcpy(s->tp_path, keep.tp_path, sizeof s->tp_path);
+            memcpy(s->dev, keep.dev, sizeof s->dev); s->ev = keep.ev;
+            cp(s->path, sizeof s->path, p->path);
+        }
         if(!strncmp(v, "array [", 7)){                   /* Track: a new song, its fields follow */
             if(!strcmp(p->key, "Track")){
-                s->title[0] = s->artist[0] = s->album[0] = 0; s->duration_ms = 0; s->have_track = 1; s->gen++;
+                s->title[0] = s->artist[0] = s->album[0] = 0; s->duration_ms = 0; s->have_track = 1; s->gen++; s->track_gen++;
             }
             return;
         }
@@ -127,4 +183,37 @@ long bsk_position_now(const bsk_state *s, long ms_since_report){
     if(bsk_playing(s) && ms_since_report > 0) p += ms_since_report;
     if(s->duration_ms > 0 && p > s->duration_ms) p = s->duration_ms;
     return p < 0 ? 0 : p;
+}
+int bsk_transport_active(const bsk_state *s){ return !strcmp(s->transport, "active"); }
+
+int bsk_phone_audio(bsk_state *s, long now){
+    int active = bsk_transport_active(s), playing = bsk_playing(s);
+    char ident[sizeof s->ev.ident];
+    snprintf(ident, sizeof ident, "%s\x1f%s", s->title, s->artist);
+    if(!s->ev.init){                                   /* the first look: what is there now is no "new" song */
+        s->ev.init = 1; s->ev.was_active = active; s->ev.was_playing = playing; cp(s->ev.ident, sizeof s->ev.ident, ident);
+    }
+    if(strcmp(ident, s->ev.ident)){                    /* another song from the player: show it */
+        cp(s->ev.ident, sizeof s->ev.ident, ident);
+        if(s->title[0] || s->artist[0]){ s->ev.suppressed = 1; s->ev.on = 0; s->ev.arm_at = 0; }
+    }
+    if(active && !s->ev.was_active){ s->ev.suppressed = 0; s->ev.arm_at = 0; }      /* the stream (re)started */
+    if(!playing && s->ev.was_playing){ s->ev.suppressed = 0; s->ev.arm_at = 0; }    /* the player paused */
+    s->ev.was_active = active; s->ev.was_playing = playing;
+    if(!active){ s->ev.on = 0; s->ev.arm_at = 0; return 0; }
+    if(!s->path[0]){ s->ev.on = 1; return 1; }         /* sound, but no player to show */
+    if(playing){ s->ev.on = 0; s->ev.arm_at = 0; return 0; }
+    if(s->ev.suppressed) return 0;
+    if(!s->ev.arm_at) s->ev.arm_at = now ? now : 1;
+    if(now - s->ev.arm_at >= BSK_STALE_MS) s->ev.on = 1;
+    return s->ev.on;
+}
+
+const char *bsk_phone_name(const bsk_state *s){
+    const char *ref = s->path[0] ? s->path : s->tp_path;
+    for(int i = 0; i < BSK_DEVS; i++){
+        size_t n = strlen(s->dev[i].path);
+        if(n && s->dev[i].alias[0] && !strncmp(ref, s->dev[i].path, n) && ref[n] == '/') return s->dev[i].alias;
+    }
+    return "";
 }

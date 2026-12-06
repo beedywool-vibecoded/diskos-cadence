@@ -1,0 +1,11 @@
+#sleep 11000
+signal time=3 sender=:1.5 -> destination=(null destination) serial=51 path=/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged
+   string "org.bluez.MediaPlayer1"
+   array [
+      dict entry(
+         string "Status"
+         variant             string "playing"
+      )
+   ]
+   array [
+   ]

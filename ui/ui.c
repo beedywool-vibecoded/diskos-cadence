@@ -16,6 +16,7 @@
 #include "receiver_progress.h"
 #include "wifi.h"
 #include "playback.h"
+#include "btsink.h"
 #include "musicdb.h"   /* persistent per-song accent cache */
 #include "bookmeta.h"
 #include "books.h"
@@ -208,6 +209,42 @@ int ui_glyph_ink_dy(const lv_font_t *f, uint32_t cp)
     int ink_top = (lh - f->base_line) - (g.ofs_y + g.box_h);      /* from the line's top to the ink's top */
     return lh / 2 - (ink_top + g.box_h / 2);
 }
+/* the offset that centres a glyph's ink across its advance (a label centred by its width, which is the advance:
+ * the ink can sit 1-2 px to one side of it) */
+int ui_glyph_ink_dx(const lv_font_t *f, uint32_t cp)
+{
+    lv_font_glyph_dsc_t g;
+    if(!f || !lv_font_get_glyph_dsc(f, &g, cp, 0)) return 0;
+    int d2 = (int)g.adv_w - 2 * g.ofs_x - g.box_w;                 /* twice (advance centre - ink centre) */
+    return d2 >= 0 ? d2 / 2 : -((-d2) / 2);
+}
+/* For a glyph that is heavier on one side (the play triangle): how far right its ink box goes so that the ink's
+ * weighted centroid, not its box, sits on the centre (px, rounded). Read from the glyph's own bitmap, once. */
+int ui_glyph_optical_dx(const lv_font_t *f, uint32_t cp)
+{
+    static struct { const lv_font_t *f; uint32_t cp; int dx; } cache[8];
+    static int ncache;
+    for(int i = 0; i < ncache; i++) if(cache[i].f == f && cache[i].cp == cp) return cache[i].dx;
+    lv_font_glyph_dsc_t g;
+    int dx = 0;
+    if(f && lv_font_get_glyph_dsc(f, &g, cp, 0) && g.box_w > 0 && g.box_h > 0){
+        lv_draw_buf_t *buf = lv_draw_buf_create(g.box_w, g.box_h, LV_COLOR_FORMAT_A8, LV_STRIDE_AUTO);
+        if(buf){
+            lv_memzero(buf->data, buf->data_size);
+            if(lv_font_get_glyph_bitmap(&g, buf)){
+                double sw = 0, sx = 0;
+                for(int y = 0; y < g.box_h; y++){
+                    const uint8_t *row = buf->data + (size_t)y * buf->header.stride;
+                    for(int x = 0; x < g.box_w; x++){ sw += row[x]; sx += row[x] * (x + 0.5); }
+                }
+                if(sw > 0){ double d = g.box_w / 2.0 - sx / sw; dx = (int)(d >= 0 ? d + 0.5 : d - 0.5); }
+            }
+            lv_draw_buf_destroy(buf);
+        }
+    }
+    if(ncache < 8){ cache[ncache].f = f; cache[ncache].cp = cp; cache[ncache++].dx = dx; }
+    return dx;
+}
 /* a one-glyph label centred in its box by its ink (moved with translate_y, so its box and alignment stay) */
 void ui_glyph_center_ink(lv_obj_t *label)
 {
@@ -217,29 +254,69 @@ void ui_glyph_center_ink(lv_obj_t *label)
     if(!t || (t[0] & 0xF0) != 0xE0 || (t[1] & 0xC0) != 0x80 || (t[2] & 0xC0) != 0x80) return;   /* words keep their baseline */
     uint32_t cp = ((uint32_t)(t[0] & 0x0F) << 12) | ((uint32_t)(t[1] & 0x3F) << 6) | (t[2] & 0x3F);
     if(cp < 0xE000) return;                                       /* icon glyphs only */
-    lv_obj_set_style_translate_y(label, ui_glyph_ink_dy(lv_obj_get_style_text_font(label, 0), cp), 0);
+    const lv_font_t *f = lv_obj_get_style_text_font(label, 0);
+    lv_obj_set_style_translate_y(label, ui_glyph_ink_dy(f, cp), 0);
+    lv_obj_set_style_translate_x(label, ui_glyph_ink_dx(f, cp), 0);
 }
+/* A one-icon label that is the whole button (a fixed width and height): its ink centred on the box by padding, so
+ * nothing depends on the line box, the advance width or a translate. pad_left / pad_top put the glyph's pen where its
+ * ink box's centre lands on the box's centre (the half pixel of an odd difference goes right / down, as LVGL rounds a
+ * centred child). Call after the final font and text. */
+void ui_glyph_center_box_opt(lv_obj_t *label, int optical)
+{
+    if(!label || !lv_obj_check_type(label, &lv_label_class)) return;
+    const unsigned char *t = (const unsigned char *)lv_label_get_text(label);
+    if(!t || (t[0] & 0xF0) != 0xE0 || (t[1] & 0xC0) != 0x80 || (t[2] & 0xC0) != 0x80) return;
+    uint32_t cp = ((uint32_t)(t[0] & 0x0F) << 12) | ((uint32_t)(t[1] & 0x3F) << 6) | (t[2] & 0x3F);
+    const lv_font_t *f = lv_obj_get_style_text_font(label, 0);
+    lv_font_glyph_dsc_t g;
+    if(!f || !lv_font_get_glyph_dsc(f, &g, cp, 0)) return;
+    int32_t sw = lv_obj_get_style_width(label, 0), sh = lv_obj_get_style_height(label, 0);
+    if(sw == LV_SIZE_CONTENT || sh == LV_SIZE_CONTENT || LV_COORD_IS_PCT(sw) || LV_COORD_IS_PCT(sh)) return;   /* fixed boxes only */
+    int bw = lv_obj_get_style_border_width(label, 0);
+    int lh = lv_font_get_line_height(f);
+    int ink_top = (lh - f->base_line) - (g.ofs_y + g.box_h);      /* from the line's top to the ink's top */
+    int pl = (sw - 2 * bw - g.box_w + 1) / 2 - g.ofs_x;           /* ink left at (w - box_w) / 2 */
+    int pt = (sh - 2 * bw - g.box_h + 1) / 2 - ink_top;
+    if(optical) pl += ui_glyph_optical_dx(f, cp);
+    if(lv_obj_get_style_text_align(label, 0) != LV_TEXT_ALIGN_LEFT) lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+    if(lv_obj_get_style_pad_left(label, 0) != pl) lv_obj_set_style_pad_left(label, pl, 0);
+    if(lv_obj_get_style_pad_right(label, 0) != 0) lv_obj_set_style_pad_right(label, 0, 0);
+    if(lv_obj_get_style_pad_top(label, 0) != pt) lv_obj_set_style_pad_top(label, pt, 0);
+    if(lv_obj_get_style_pad_bottom(label, 0) != 0) lv_obj_set_style_pad_bottom(label, 0, 0);
+    if(lv_obj_get_style_translate_x(label, 0)) lv_obj_set_style_translate_x(label, 0, 0);
+    if(lv_obj_get_style_translate_y(label, 0)) lv_obj_set_style_translate_y(label, 0, 0);
+}
+void ui_glyph_center_box(lv_obj_t *label){ ui_glyph_center_box_opt(label, 0); }
 void ui_pp_glyph(lv_obj_t *label, int playing)
 {
     if(label == NULL) return;
     const char *t = playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY;
     if(strcmp(lv_label_get_text(label), t) != 0) lv_label_set_text(label, t);
     const lv_font_t *f = lv_obj_get_style_text_font(label, 0);
-    int dx = 0;
-    lv_font_glyph_dsc_t g;
-    if(!playing && lv_font_get_glyph_dsc(f, &g, 0xF04B, 0)) dx = (g.box_w + 5) / 10;
+    /* a label that IS the button (a theme gave it a fixed size): its ink centred on the box, the play triangle by its
+     * weighted centroid (it is heavier on its flat side) */
+    int32_t sw = lv_obj_get_style_width(label, 0), sh = lv_obj_get_style_height(label, 0);
+    if(sw != LV_SIZE_CONTENT && sh != LV_SIZE_CONTENT && !LV_COORD_IS_PCT(sw) && !LV_COORD_IS_PCT(sh) && sw > 0 && sh > 0){
+        ui_glyph_center_box_opt(label, !playing);
+        return;
+    }
+    /* a label centred in its button: the ink across the advance and in the line (translate), the triangle's optical
+     * shift as padding */
+    int dx = playing ? 0 : ui_glyph_optical_dx(f, 0xF04B);
     if(lv_obj_get_style_pad_left(label, 0) != dx){
         lv_obj_set_style_pad_left(label, dx, 0);
         lv_obj_set_style_pad_right(label, -dx, 0);
     }
-    /* a label that IS the button (a theme gave it a fixed height): its glyph's ink centred top to bottom too */
-    int32_t sh = lv_obj_get_style_height(label, 0);
-    if(sh != LV_SIZE_CONTENT && !LV_COORD_IS_PCT(sh) && sh > 0){
+    if(sh != LV_SIZE_CONTENT && !LV_COORD_IS_PCT(sh) && sh > 0){   /* a fixed height only: the ink centred top to bottom by padding */
         int bw = lv_obj_get_style_border_width(label, 0), lh = lv_font_get_line_height(f);
         int pt = sh / 2 - bw - lh / 2 + ui_glyph_ink_dy(f, playing ? 0xF04C : 0xF04B);
         if(pt < 0) pt = 0;
         if(lv_obj_get_style_pad_top(label, 0) != pt) lv_obj_set_style_pad_top(label, pt, 0);
+        lv_obj_set_style_translate_x(label, ui_glyph_ink_dx(f, playing ? 0xF04C : 0xF04B), 0);
+        return;
     }
+    ui_glyph_center_ink(label);
 }
 
 /* The input a label was last given, kept beside it: a LONG_DOT label edits its own copy ("Long na..."), so comparing
@@ -2194,6 +2271,8 @@ static void np_transport_glyphs(int book)
     lv_obj_set_style_text_font(btn_next, book ? TF(UI_22) : TF(UI_28), LV_PART_MAIN);
     lv_label_set_text(btn_prev, book ? "-15" : LV_SYMBOL_PREV);
     lv_label_set_text(btn_next, book ? "+30" : LV_SYMBOL_NEXT);
+    ui_glyph_center_box(btn_prev);   /* a theme's fixed-size key: its ink centred again for the final font (icons only) */
+    ui_glyph_center_box(btn_next);
 }
 
 /* ---- audiobook sleep timer (moon on Now Playing) --------------------------------------------- */
@@ -3795,6 +3874,19 @@ void ui_update(const track_state_t *st)
         }
     }
 
+    {   /* Bluetooth DAC, "Phone audio" (a video or a Reel, not the player's song): no skip keys, no progress, no times */
+        int pa = playback_source() == PB_SRC_BTSINK && btsink_phone_audio();
+        static int shown_pa = 0;
+        if(pa != shown_pa){
+            shown_pa = pa;
+            lv_obj_t *o[] = { btn_prev, btn_next, ring, t_elapsed, t_remain };
+            for(unsigned i = 0; i < sizeof o / sizeof o[0]; i++){
+                if(!o[i]) continue;
+                if(pa) lv_obj_add_flag(o[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(o[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
     dur = st->duration_ms;
     g_track_dur = dur;
     pos = st->position_ms;
@@ -4040,6 +4132,34 @@ static void probe_walk(lv_obj_t *o, int depth, int *first_y, int title_bottom){
         if(depth < 6) probe_walk(c, depth + 1, first_y, title_bottom);
     }
 }
+/* host preview: every one-icon label and the box it sits in (DISKOS_PREVIEW_GLYPHS=1 logs them with the screenshot;
+ * tools/glyph_centre.py measures the ink against the box). The box is the nearest of the label and its ancestors that
+ * paints a background. */
+static void glyph_walk(lv_obj_t *o){
+    uint32_t n = lv_obj_get_child_count(o);
+    for(uint32_t i = 0; i < n; i++){
+        lv_obj_t *c = lv_obj_get_child(o, (int32_t)i);
+        if(lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) continue;
+        if(lv_obj_check_type(c, &lv_label_class)){
+            const unsigned char *t = (const unsigned char *)lv_label_get_text(c);
+            if(t && strlen((const char *)t) == 3 && (t[0] & 0xF0) == 0xE0){
+                uint32_t cp = ((uint32_t)(t[0] & 0x0F) << 12) | ((uint32_t)(t[1] & 0x3F) << 6) | (t[2] & 0x3F);
+                lv_obj_t *box = c;
+                int32_t sw = lv_obj_get_style_width(c, 0), sh = lv_obj_get_style_height(c, 0);
+                int fixed = sw != LV_SIZE_CONTENT && sh != LV_SIZE_CONTENT && !LV_COORD_IS_PCT(sw) && !LV_COORD_IS_PCT(sh);
+                while(!fixed && box && lv_obj_get_style_bg_opa(box, 0) < LV_OPA_50) box = lv_obj_get_parent(box);   /* a fixed-size label is its own button */
+                if(cp >= 0xE000 && box && box != lv_screen_active() && box != lv_layer_top()){
+                    lv_area_t a; lv_obj_get_coords(box, &a);
+                    lv_color_t fg = lv_obj_get_style_text_color(c, 0), bg = lv_obj_get_style_bg_color(box, 0);
+                    fprintf(stderr, "[glyph] cp=%04X box=%d,%d,%d,%d fg=%02X%02X%02X bg=%02X%02X%02X self=%d\n", (unsigned)cp,
+                            (int)a.x1, (int)a.y1, (int)a.x2, (int)a.y2, fg.red, fg.green, fg.blue, bg.red, bg.green, bg.blue, box == c);
+                }
+            }
+        }
+        glyph_walk(c);
+    }
+}
+void ui_glyph_probe(void){ glyph_walk(lv_screen_active()); glyph_walk(lv_layer_top()); }
 void ui_header_probe(void){
     int first = 999;
     probe_walk(lv_screen_active(), 0, &first, -1);

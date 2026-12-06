@@ -167,6 +167,177 @@ static const char *SIG_NOT_PROVIDED =   /* the phone's first report before its m
     "   ]\n"
     "   array [\n"
     "   ]\n";
+#define TP "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/sep1/fd0"
+static const char *tp_sig(const char *state){
+    static char b[1024];
+    snprintf(b, sizeof b,
+        "signal time=1 sender=:1.5 -> destination=(null destination) serial=50 path=" TP "; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged\n"
+        "   string \"org.bluez.MediaTransport1\"\n"
+        "   array [\n"
+        "      dict entry(\n"
+        "         string \"State\"\n"
+        "         variant             string \"%s\"\n"
+        "      )\n"
+        "   ]\n"
+        "   array [\n"
+        "   ]\n", state);
+    return b;
+}
+static const char *status_sig(const char *path, const char *status){
+    static char b[1024];
+    snprintf(b, sizeof b,
+        "signal time=1 sender=:1.5 -> destination=(null destination) serial=51 path=%s; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged\n"
+        "   string \"org.bluez.MediaPlayer1\"\n"
+        "   array [\n"
+        "      dict entry(\n"
+        "         string \"Status\"\n"
+        "         variant             string \"%s\"\n"
+        "      )\n"
+        "   ]\n", path, status);
+    return b;
+}
+static const char *SIG_TRACK2 =
+    "signal time=9 sender=:1.5 -> destination=(null destination) serial=60 path=" P0 "; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged\n"
+    "   string \"org.bluez.MediaPlayer1\"\n"
+    "   array [\n"
+    "      dict entry(\n"
+    "         string \"Track\"\n"
+    "         variant             array [\n"
+    "               dict entry(\n"
+    "                  string \"Title\"\n"
+    "                  variant                      string \"Racing Into The Night\"\n"
+    "               )\n"
+    "            ]\n"
+    "      )\n"
+    "   ]\n";
+static const char *REMOVED_P0 =
+    "signal time=10 sender=:1.5 -> destination=(null destination) serial=70 path=/; interface=org.freedesktop.DBus.ObjectManager; member=InterfacesRemoved\n"
+    "   object path \"" P0 "\"\n"
+    "   array [\n"
+    "      string \"org.bluez.MediaPlayer1\"\n"
+    "   ]\n";
+static const char *ADDED_P1 =
+    "signal time=11 sender=:1.5 -> destination=(null destination) serial=71 path=/; interface=org.freedesktop.DBus.ObjectManager; member=InterfacesAdded\n"
+    "   object path \"/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player1\"\n"
+    "   array [\n"
+    "      dict entry(\n"
+    "         string \"org.bluez.MediaPlayer1\"\n"
+    "         array [\n"
+    "            dict entry(\n"
+    "               string \"Name\"\n"
+    "               variant                   string \"Podcasts\"\n"
+    "            )\n"
+    "            dict entry(\n"
+    "               string \"Status\"\n"
+    "               variant                   string \"playing\"\n"
+    "            )\n"
+    "         ]\n"
+    "      )\n"
+    "   ]\n";
+static const char *OBJS_TP =   /* GetManagedObjects with the stream already flowing and the device's Alias */
+    "method return time=1 sender=:1.5 -> destination=:1.90 serial=12 reply_serial=2\n"
+    "   array [\n"
+    "      dict entry(\n"
+    "         object path \"/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF\"\n"
+    "         array [\n"
+    "            dict entry(\n"
+    "               string \"org.bluez.Device1\"\n"
+    "               array [\n"
+    "                  dict entry(\n"
+    "                     string \"Alias\"\n"
+    "                     variant                         string \"Beedy's Pixel\"\n"
+    "                  )\n"
+    "                  dict entry(\n"
+    "                     string \"Name\"\n"
+    "                     variant                         string \"Pixel 8\"\n"
+    "                  )\n"
+    "               ]\n"
+    "            )\n"
+    "         ]\n"
+    "      )\n"
+    "      dict entry(\n"
+    "         object path \"" TP "\"\n"
+    "         array [\n"
+    "            dict entry(\n"
+    "               string \"org.bluez.MediaTransport1\"\n"
+    "               array [\n"
+    "                  dict entry(\n"
+    "                     string \"State\"\n"
+    "                     variant                         string \"active\"\n"
+    "                  )\n"
+    "               ]\n"
+    "            )\n"
+    "         ]\n"
+    "      )\n"
+    "   ]\n";
+/* the Reel case (owner, 1.0.3): music paused on the phone, a video plays with no AVRCP metadata */
+static void phone_audio_tests(void){
+    bsk_state s; bsk_parser p;
+    bsk_init(&s, &p);
+    feed(&s, &p, OBJS);                                    /* YouTube Music, "Idol", playing */
+    feed(&s, &p, OBJS_TP);
+    STREQ(s.transport, "active"); STREQ(s.tp_path, TP);
+    STREQ(s.name, "YouTube Music");                        /* the device's Name / Alias never become the player's */
+    STREQ(bsk_phone_name(&s), "Beedy's Pixel");            /* the Alias wins over the Name */
+    long t = 1000;
+    CHECK(!bsk_phone_audio(&s, t));                         /* playing: its song */
+    feed(&s, &p, status_sig(P0, "paused"));                /* the music app pauses, the stream keeps going */
+    CHECK(!bsk_phone_audio(&s, t += 100));
+    CHECK(!bsk_phone_audio(&s, t += BSK_STALE_MS - 200));  /* the phone winding the stream down after a pause */
+    CHECK(bsk_phone_audio(&s, t += 200));                   /* still flowing: a Reel, not "Idol" */
+    CHECK(bsk_phone_audio(&s, t += 60000));
+    feed(&s, &p, tp_sig("idle"));                           /* the Reel stops: the last song, paused, as before */
+    CHECK(!bsk_phone_audio(&s, t += 100));
+    feed(&s, &p, tp_sig("active"));                         /* another video: armed again from the stream's start */
+    CHECK(!bsk_phone_audio(&s, t += 100));
+    CHECK(bsk_phone_audio(&s, t += BSK_STALE_MS));
+    feed(&s, &p, status_sig(P0, "playing"));               /* the music app plays again: its song at once */
+    CHECK(!bsk_phone_audio(&s, t += 10));
+    feed(&s, &p, status_sig(P0, "paused"));
+    CHECK(!bsk_phone_audio(&s, t += 10));                   /* (the ticks run every 250 ms) */
+    CHECK(bsk_phone_audio(&s, t += BSK_STALE_MS));
+    feed(&s, &p, SIG_TRACK2);                               /* a new Track while paused: shown */
+    CHECK(!bsk_phone_audio(&s, t += 10));
+    CHECK(!bsk_phone_audio(&s, t += 3 * BSK_STALE_MS));     /* until the next pause or stream start */
+    feed(&s, &p, status_sig(P0, "stopped"));
+    CHECK(!bsk_phone_audio(&s, t += 10));                   /* "stopped" is not "playing", but the song just changed: was_playing 0 */
+    feed(&s, &p, tp_sig("idle")); bsk_phone_audio(&s, t += 10);
+    feed(&s, &p, tp_sig("active"));
+    CHECK(!bsk_phone_audio(&s, t += 10));
+    CHECK(bsk_phone_audio(&s, t += BSK_STALE_MS));          /* stopped + streaming for 5 s */
+    /* the player object is dropped while sound flows: nothing of its song is left, "Phone audio" at once */
+    feed(&s, &p, REMOVED_P0);
+    STREQ(s.path, ""); STREQ(s.title, "");
+    CHECK(bsk_phone_audio(&s, t += 10));
+    STREQ(bsk_phone_name(&s), "Beedy's Pixel");             /* named from the stream's device */
+    /* the phone addresses another player (player0 -> player1), playing: followed, its view at once */
+    feed(&s, &p, ADDED_P1);
+    STREQ(s.path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player1"); STREQ(s.name, "Podcasts");
+    STREQ(s.transport, "active");                           /* the stream survives the switch */
+    CHECK(!bsk_phone_audio(&s, t += 10));
+    /* the stream object itself goes */
+    feed(&s, &p,
+        "signal time=12 sender=:1.5 -> destination=(null destination) serial=72 path=/; interface=org.freedesktop.DBus.ObjectManager; member=InterfacesRemoved\n"
+        "   object path \"" TP "\"\n"
+        "   array [\n"
+        "      string \"org.bluez.MediaTransport1\"\n"
+        "   ]\n");
+    STREQ(s.transport, "");
+    feed(&s, &p, status_sig("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player1", "paused"));
+    CHECK(!bsk_phone_audio(&s, t += 3 * BSK_STALE_MS));     /* no stream: never "Phone audio" */
+    /* a transport signal for another interface on the fd path is ignored */
+    bsk_init(&s, &p);
+    feed(&s, &p,
+        "signal time=13 sender=:1.5 -> destination=(null destination) serial=73 path=" TP "; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged\n"
+        "   string \"org.bluez.MediaPlayer1\"\n"
+        "   array [\n"
+        "      dict entry(\n"
+        "         string \"State\"\n"
+        "         variant             string \"active\"\n"
+        "      )\n"
+        "   ]\n");
+    STREQ(s.transport, ""); STREQ(s.path, "");
+}
 int main(void){
     bsk_state s; bsk_parser p;
     bsk_init(&s, &p);
@@ -233,6 +404,7 @@ int main(void){
     /* "Not Provided" is AVRCP's empty: never shown (the view falls back to the player's name or "Phone") */
     feed(&s, &p, SIG_NOT_PROVIDED);
     STREQ(s.title, ""); STREQ(s.artist, "");
+    phone_audio_tests();
     printf("btsink_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

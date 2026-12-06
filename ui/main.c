@@ -31,6 +31,8 @@
 #include "fb_pan.h"
 #include "controls.h"
 #include "screens.h"
+#include "gesture.h"
+#include "scrollfeel.h"
 #include "cadence.h"
 #include "dispname.h"
 #include "btsink.h"
@@ -5152,6 +5154,7 @@ int main(int argc, char **argv){
              * (default scroll_limit=10). NB: scroll_throw is a slowdown-%, left at its
              * default - coast feel is a user-testing call, not safe to guess blind. */
             lv_indev_set_scroll_limit(g_touch, 18);
+            scrollfeel_init(g_touch);
             lv_indev_add_event_cb(g_touch, touch_modal_press_cb,
                                  LV_EVENT_PRESSED, NULL);
             g_dbg = (access("/usr/data/touch_dbg", 0)==0);
@@ -5210,6 +5213,8 @@ int main(int argc, char **argv){
     int sx=0, sy=0, lastx=0, lasty=0; uint32_t sms=0; int s_press_scr=SCR_HOME;   /* swipe tracking + the screen the press began on */
     int nav_press_ok = 0;   /* the press began where a Home swipe may apply (nav_swipe_ok at the press) */
     int edge_back = 0;      /* a left-edge press that may finish as a Back at any speed (cleared when the gesture turns into something else) */
+    gs_track_t gs = {0};    /* the gesture's path for the edge rules (gesture.h): early direction, glitch jumps, list scroll */
+    int gs_took = 0;        /* a Back / Home was recognised while moving: LVGL let go of the touch, the release commits it */
     int cover_tap=0;   /* press landed on the NP cover -> LVGL's cover click opens full-screen art (not a seek) */
     int fsart_touch=0; /* press began while full-screen art was up -> LVGL's overlay click closes it; we only swallow */
     int sleep_touch=0; /* press began while the sleep popover was up -> swallow the whole gesture (no ring seek) */
@@ -5272,6 +5277,7 @@ int main(int argc, char **argv){
     unsigned delivery=UI_WAKE_NAMES|UI_WAKE_STILL|UI_WAKE_BT;
     uint32_t still_due=lv_tick_get();
     for(;;){
+        scrollfeel_pass_start();
         delivery=ui_wake_topics(delivery|ui_wake_take());
         if(delivery&UI_WAKE_SCAN){scanner_poll(NULL);delivery&=~UI_WAKE_SCAN;}
         if(delivery&UI_WAKE_NAMES){dnui_deliver();delivery&=~UI_WAKE_NAMES;}
@@ -5448,12 +5454,15 @@ int main(int argc, char **argv){
         int shutdown_input = shutdown_input_blocked();
         if(shutdown_input) shutdown_touch = 1;
         g_touch_modal_press = 0;   /* set again by touch_modal_press_cb if this frame's reads deliver a press on a dialog */
+        scrollfeel_handler_start();
         if(g_touch && (shutdown_touch || bl_state == 2 || woke)){
             lv_indev_wait_release(g_touch);
             lv_indev_read(g_touch);   /* read the touch now: the latch must see the waking press, not an old sample */
         }
         if(g_touch && g_touch_raw>=0)lv_indev_read(g_touch);
+        scrollfeel_after_read();   /* a moving list: the 16 ms tick, the fling rescaled to it (scrollfeel.h) */
         uint32_t wait = lv_timer_handler();
+        scrollfeel_handler_done();
         if(bl_state != 2 && g_draw_dark){   /* waking: repaint everything, then light it (draw_set_dark) */
             /* Artwork completion is retained while dark and applied above. */
             draw_set_dark(0);
@@ -5504,6 +5513,7 @@ int main(int argc, char **argv){
                     woke = 1;
                 } else {
                     sx=p.x; sy=p.y; lastx=p.x; lasty=p.y; sms=lv_tick_get();
+                    gs_begin(&gs, p.x, p.y, sms); gs_took = 0;
                     g_press_sx = g_press_lx = p.x; g_press_sy = g_press_ly = p.y;
                     s_press_scr=screen_current();   /* a gesture belongs to the screen it STARTED on */
                     cover_tap = 0;
@@ -5529,7 +5539,7 @@ int main(int argc, char **argv){
                             albumwall_drag_begin(sx);   /* CENTRE press -> linear drag. Rim-band press is rim-only, and */
                     }                                   /* the left edge is reserved for the back-swipe (not armed as a drag) */
                     nav_press_ok = nav_swipe_ok(s_press_scr, fsart_touch || sleep_touch || modal_touch, bl_state != 2);
-                    edge_back = nav_press_ok && sx < BACK_START_MAX_X && !screen_on_drag_control(sx, sy);   /* a slow slide from the left edge is still a Back; a slider keeps its drag */
+                    edge_back = nav_press_ok && gs_back_zone(sx, sy) && !screen_on_drag_control(sx, sy);   /* a slow slide from the left edge is still a Back; a slider keeps its drag */
                     g_tap_tick = lv_tick_get(); if(!g_tap_tick) g_tap_tick = 1;
                     fprintf(stderr,"TAP x=%d y=%d\n",sx,sy); fflush(stderr);
                     if(g_dbg && g_dbgdot){
@@ -5540,6 +5550,8 @@ int main(int argc, char **argv){
             } else if(ts==LV_INDEV_STATE_PRESSED){
                 last_activity = lv_tick_get();
                 lastx=p.x; lasty=p.y; g_press_lx=p.x; g_press_ly=p.y;
+                gs_move(&gs, p.x, p.y);
+                if(!gs_took && lv_indev_get_scroll_obj(g_touch)) gs_note_scroll(&gs);   /* a list scroll owns the gesture: no edge swipe */
                 int rim_own = 0;
                 if(!modal_touch && screen_dialog_open()){
                     /* a dialog opened under a gesture that was already running: end whatever it armed (rim scroll, cover-flow
@@ -5556,13 +5568,21 @@ int main(int argc, char **argv){
                 if(rim_own || screen_current() != s_press_scr ||
                    !nav_swipe_ok(screen_current(), fsart_touch || sleep_touch || modal_touch, bl_state != 2))
                     nav_press_ok = 0;
-                if(!nav_press_ok || (lv_indev_get_scroll_obj(g_touch) && lv_indev_get_scroll_dir(g_touch) == LV_DIR_VER))
+                if(!nav_press_ok || gs.scrolled || gs.jump || (gs.dir != GS_DIR_NONE && gs.dir != GS_DIR_RIGHT))
                     edge_back = 0;
+                /* the reverse: once the edge swipe is clearly a Back (or a Home), the list under it lets go of the touch */
+                if(!gs_took && nav_press_ok && !rim_own && !modal_touch && screen_current() != SCR_NOWPLAYING &&
+                   screen_current() != SCR_QUICK && !screen_on_drag_control(sx, sy) &&
+                   ((edge_back && gs_is_back(&gs, p.x, p.y)) || gs_is_home(&gs, p.x, p.y, HOME_SWIPE_Y, g_swipe_thresh))){
+                    gs_took = 1;
+                    lv_indev_wait_release(g_touch);
+                }
                 /* a pull from the top edge brings Quick Settings down under the finger (the release opens or cancels it) */
                 {
                     int pdy = p.y - sy, pdx = p.x - sx;
-                    if(!modal_touch && !fsart_touch && !sleep_touch && !rim_own && sy < 40 &&
-                       (screen_drawer_live() || (pdy >= 12 && pdy > 2 * (pdx < 0 ? -pdx : pdx))) &&
+                    (void)pdx;
+                    if(!modal_touch && !fsart_touch && !sleep_touch && !rim_own && sy < GS_TOP_BAND && !gs_took &&
+                       (screen_drawer_live() || gs_pull_ok(&gs, p.x, p.y)) &&
                        screen_drawer_drag(pdy)){
                         nav_press_ok = 0; edge_back = 0;
                     }
@@ -5580,7 +5600,7 @@ int main(int argc, char **argv){
                     albumwall_drag_cancel();
                     ui_np_seek_cancel();
                 }
-                if(p.x >= 0 && p.x < 360 && p.y >= 0 && p.y < 360){ lastx = p.x; lasty = p.y; g_press_lx = p.x; g_press_ly = p.y; }
+                if(p.x >= 0 && p.x < 360 && p.y >= 0 && p.y < 360){ lastx = p.x; lasty = p.y; g_press_lx = p.x; g_press_ly = p.y; gs_move(&gs, p.x, p.y); }
                 if(rim_release()){
                     /* rim-scroll owned this gesture -> no nav/tap classification */
                 } else {
@@ -5616,19 +5636,20 @@ int main(int argc, char **argv){
                     int slow = edge_back && cur == s_press_scr && nav_swipe_ok(cur, 0, bl_state != 2);
                     if(cur==SCR_QUICK && vert && dy<0 && ady>=g_swipe_thresh && dt<700){
                         screen_back();                       /* swipe up closes quick settings */
-                    } else if(cur!=SCR_QUICK && cur!=SCR_SAVER && sy<40 &&
+                    } else if(cur!=SCR_QUICK && cur!=SCR_SAVER && sy<GS_TOP_BAND && !gs.jump && !gs.scrolled && gs.dir == GS_DIR_DOWN &&
                               ((vert && dy>0 && dy>=g_swipe_thresh && dt<700) ||
                                (screen_drawer_live() && dy >= 120))){   /* a slow pull past a third of the screen opens too */
                         screen_show(SCR_QUICK);              /* pull down from top edge */
                         quicksettings_refresh(ui_view_playing());
-                    } else if(sy >= HOME_SWIPE_Y && vert && dy<0 && ady>=g_swipe_thresh && dt<700 &&
+                    } else if(gs_is_home(&gs, lastx, lasty, HOME_SWIPE_Y, g_swipe_thresh) && (dt<700 || gs_took) &&
                               nav_press_ok && cur==s_press_scr && nav_swipe_ok(cur, 0, bl_state != 2)){
                         go_home(cur);                        /* quick swipe up from the bottom edge = Home */
                     } else if(cur==SCR_NOWPLAYING){
                         /* On Now Playing a nav swipe must be a LONG, STRAIGHT,
                          * horizontal slide (so it's not confused with a seek drag
                          * along the ring): right = hub, left = back. */
-                        if(adx >= NP_NAV_DIST && adx > ady*NP_NAV_STRAIGHT && (dt<900 || (slow && dx>0))){
+                        if(adx >= NP_NAV_DIST && adx > ady*NP_NAV_STRAIGHT && !gs.jump && (gs.dir == GS_DIR_LEFT || gs.dir == GS_DIR_RIGHT) &&
+                           (dt<900 || (slow && dx>0))){
                             if(dx < 0) screen_show(SCR_NPHUB);
                             else       screen_back();
                         }
@@ -5638,7 +5659,7 @@ int main(int argc, char **argv){
                     } else if(cur==SCR_ALBUMWALL && s_press_scr==SCR_ALBUMWALL){
                         /* gated on s_press_scr so the very tap that OPENED the cover flow (a click on the
                          * Library "Albums" row) is never re-read here as a cover tap that plays. */
-                        if(sx < BACK_START_MAX_X && horiz && dx>0 && adx>=g_swipe_thresh && (dt<700 || slow)){
+                        if(gs_is_back(&gs, lastx, lasty) && (dt<700 || slow)){
                             albumwall_drag_cancel();            /* left-edge right-swipe = back (drag wasn't armed here) */
                             screen_back();
                         } else if(adx<18 && ady<18 && sx>=100 && sx<=260 && sy>=76 && sy<=214 && dt<900){
@@ -5649,15 +5670,18 @@ int main(int argc, char **argv){
                             albumwall_drag(lastx);              /* apply the (fused) final finger position first */
                             albumwall_drag_end();               /* then finger drag -> inertial fling + snap */
                         }
-                    } else if(horiz && dx>0 && adx>=g_swipe_thresh && (dt<700 || slow) &&
-                              sx < BACK_START_MAX_X){
-                        fprintf(stderr,"BACK swipe sx=%d dx=%d dy=%d dt=%u\n",sx,dx,dy,dt); fflush(stderr);
+                    } else if(gs_is_back(&gs, lastx, lasty) && (dt<700 || slow || gs_took)){
+                        fprintf(stderr,"BACK swipe sx=%d sy=%d dx=%d dy=%d dt=%u\n",sx,sy,dx,dy,dt); fflush(stderr);
                         /* inside Library, step through its sub-views first */
                         if(!(cur==SCR_LIBRARY && library_back())) screen_back();
                     }
                     }
                 }
-                edge_back = 0; nav_press_ok = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */
+                if(gs_back_zone(sx, sy) && lastx - sx >= GS_BACK_MIN_DX && !gs_is_back(&gs, lastx, lasty)){   /* an edge slide that was not a Back: why */
+                    fprintf(stderr, "BACK refused sx=%d sy=%d dx=%d dy=%d dir=%d jump=%d scrolled=%d\n",
+                            sx, sy, lastx - sx, lasty - sy, gs.dir, gs.jump, gs.scrolled); fflush(stderr);
+                }
+                edge_back = 0; nav_press_ok = 0; gs_took = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */
                 if(screen_drawer_live()) screen_drawer_cancel();   /* a pull that did not open: the drawer goes back up */
             }
             if(!shutdown_touch) prev_ts = ts;
@@ -5986,6 +6010,7 @@ int main(int argc, char **argv){
         for(lv_timer_t *timer=lv_timer_get_next(NULL);timer;timer=lv_timer_get_next(timer)){
             if(!timer->paused)wait=ui_deadline_min(wait,now,timer->last_run+timer->period);
         }
+        scrollfeel_pass_end();
         int inputs[]={g_touch_raw,g_key_fd,file_observer_fd()};
         ui_wake_wait(wait_origin+wait,inputs,sizeof inputs/sizeof inputs[0]);
     }

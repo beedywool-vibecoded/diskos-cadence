@@ -7,6 +7,7 @@
 #define DISKOS_OTA_H
 #include <stddef.h>
 #include <stdatomic.h>
+#include "playgate.h"
 
 typedef struct {
     const char *updates;      /* /usr/data/updates (incoming/, pending/, accepted, rollback live here) */
@@ -74,6 +75,7 @@ int  ota_trial_maybe_me(const ota_paths_t *p);                        /* 0 = the
  * including NULs; cap reached before LF/EOF means no valid decision (prompt may
  * re-ask). Bounds UI-thread scanning of corrupt/hostile files diskOS never writes. */
 int  ota_trial_decided(const ota_paths_t *p);
+int  ota_pcm_sample(const ota_paths_t *p, pg_sub_t *out, int max);   /* every playback substream status, parsed (playgate.h) */
 int  ota_pcm_running(const ota_paths_t *p);                           /* 1 = some playback substream is RUNNING */
 int  ota_health_write(const ota_paths_t *p);                          /* 1 = wrote <updates>/healthy for the running trial build */
 int  ota_revert_write(const ota_paths_t *p);                          /* 1 = wrote <updates>/revert (user chose "Go back") for the running trial */

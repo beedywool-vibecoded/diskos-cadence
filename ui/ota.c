@@ -782,6 +782,18 @@ int ota_pcm_running(const ota_paths_t *p){
     globfree(&g);
     return found;
 }
+int ota_pcm_sample(const ota_paths_t *p, pg_sub_t *out, int max){
+    glob_t g; int n = 0;
+    if(glob(p->pcm_glob, 0, NULL, &g) != 0) return 0;
+    for(size_t i = 0; i < g.gl_pathc && n < max; i++){
+        char t[512];
+        if(read_file(g.gl_pathv[i], t, sizeof t) <= 0) continue;
+        snprintf(out[n].path, sizeof out[n].path, "%s", g.gl_pathv[i]);
+        if(pg_parse_status(t, &out[n])) n++;
+    }
+    globfree(&g);
+    return n;
+}
 static int write_marker(const ota_paths_t *p, const char *name, const char *sha){          /* SHA256=<hex>\n, tmp + fsync + rename + dir fsync */
     char tmp[300], dst[300], b[80];
     snprintf(tmp, sizeof tmp, "%s/%s.tmp", p->updates, name);

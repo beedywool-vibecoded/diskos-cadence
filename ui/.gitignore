@@ -31,6 +31,8 @@ tests/m3_color_test
 tests/cadence_test
 tests/btsink_test
 tests/m3_loader_test
+tests/playgate_test
+tests/gesture_test
 
 # UI and FreeType build products
 mq_ui
@@ -40,3 +42,4 @@ out/
 # Docker build helpers (artwork / audio decoders)
 diskos-artdec
 diskos-audiodec
+preview/fakedbus/calls.log

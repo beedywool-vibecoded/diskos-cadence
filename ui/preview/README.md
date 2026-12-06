@@ -53,6 +53,19 @@ or a local Cadence server. A first argument opens a screen: `cadence`, or `caden
 The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
 `DISKOS_PREVIEW_HEADERS=1` logs where the page header sits (`[hdr]` Back and title boxes, the first row under them) with the screenshot;
 `DISKOS_PREVIEW_FRAMELOG=1` logs every redraw (`[frame] t=<ms> render=<ms> px=<pixels flushed>`) to that log;
+`DISKOS_PREVIEW_GLYPHS=1` logs, with each screenshot, every one-icon button's box (`[glyph] cp=E3A1 box=x1,y1,x2,y2
+fg= bg= self=`): `tools/glyph_centre.py shot.png diskos_boot.log --crop-dir DIR --prefix NAME` then prints how far
+each icon's ink sits from its button's centre (ink box centre and weighted centroid, px) and writes 8x crops with the
+centre marked (`docs/assets/cadence/centring/`). A `drag` step takes a fifth number, its duration in ms (default 300):
+`3000 drag 180 300 180 80 120` is a fling. With `DISKOS_M3E_FRAMETIME=1` each list scroll logs one `scroll:` line
+(frames, fps, longest gap, redraw time and area, loop passes); `DISKOS_SCROLL_FAST=0` keeps the old 33 ms tick while a
+list moves, for an A/B.
+Bluetooth DAC without a phone: `DISKOS_PREVIEW_BTSINK=1` stands for the source switch, and `preview/fakedbus/`
+replays a phone (build `gcc -O1 -o fakedbus preview/fakedbus/fakedbus.c`, copy it to
+`out/preview/root/usr/bin/dbus-send` and `.../dbus-monitor`, run with `FAKEDBUS_DIR=$PWD/preview/fakedbus`): the
+player paused on a song while the A2DP transport is active, then playing at 11 s. Now Playing shows the song paused,
+"Phone audio" after 5 s, then the song again (`docs/assets/cadence/bluetooth-dac-*.png`); the calls the UI makes
+(Pause, Next...) go to `preview/fakedbus/calls.log`.
 `mq_ui-preview search:<text>` opens Search with that query's results; `mq_ui-preview ota` taps the Update diskOS row (with `usr/data/updates/pending/ready` and `etc/diskos-ota/*` in the sandbox: "Update ready" > Install), `mq_ui-preview about` opens Device Info; `mq_ui-preview beam:1` the Beam picker searching (`DISKOS_PREVIEW_BEAM_PHASE=1`: connecting to "Living Room"). Japanese, Chinese and Korean beyond the
 built-in subset come from the Disc's stock `SourceHanSans-Regular.ttc` (four faces SC, TC, JP, KR, TrueType outlines;
 the UI's FreeType has no CFF): to see them, put such a file at

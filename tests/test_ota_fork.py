@@ -259,7 +259,7 @@ class UiStageTests(unittest.TestCase):
         ui = ROOT / 'ui'
         subprocess.run(['gcc', '-g', '-O1', '-D_GNU_SOURCE', '-DSYSTEM_CORE_ONLY', f'-DCFG_PATH="{cfg}/diskos.conf"',
                         f'-DCFG_DIR="{cfg}"', f'-DLEGACY_CONF="{cfg}/n1"', f'-DLEGACY_SWIPE="{cfg}/n2"', f'-I{ui}',
-                        str(ui / 'ota.c'), str(ui / 'system.c'), str(ui / 'config.c'), str(ui / 'ota_policy.c'),
+                        str(ui / 'ota.c'), str(ui / 'system.c'), str(ui / 'config.c'), str(ui / 'ota_policy.c'), str(ui / 'playgate.c'),
                         str(HARNESS), '-pthread', '-o', str(cls.exe)], check=True, capture_output=True, timeout=300)
 
     @classmethod

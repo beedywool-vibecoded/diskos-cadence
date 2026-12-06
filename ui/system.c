@@ -312,6 +312,8 @@ int sys_reset_settings(void){
 #include "scanner.h"
 #include "version.h"
 #include "ota.h"
+#include "playgate.h"
+#include "playback.h"
 #include "i18n.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -436,13 +438,14 @@ static void notice_result(const char *tag, int bundle){
     strcpy(g_notice.available, v); g_notice.bundle = !!bundle;
     settings_row_values_refresh();
 }
+static int playing_now(void);
 static void notice_poll(void){
     char pending[40];
     int cmp = sys_ver_cmp(g_notice.announced, g_notice.available);
     if(g_notice.bundle && g_auto_enabled && ota_supported(&OTA_DEV)) return;   /* it downloads by itself; "Update ready" follows */
     if(!system_ota_available() || (cmp != -1 && !(g_notice.waiting && cmp == 0)) ||
        !ui_ota_idle() || g_m ||
-       ota_pcm_running(&OTA_DEV) || ota_pending(&OTA_DEV, pending, sizeof pending)) return;
+       playing_now() || ota_pending(&OTA_DEV, pending, sizeof pending)) return;
     /* Save once before display, then retry a refused hint on later idle polls.
      * Reboot clears waiting: a crash may suppress a note, but cannot repeat it. */
     if(cmp == -1){
@@ -487,7 +490,51 @@ static int auto_wifi_up(void);
 static struct { uint32_t at; int tries, hint; char dead[24]; } g_bg;
 #define OTA_BG_SPACING_MS (10u * 60u * 1000u)
 #define OTA_BG_TRIES 6
-static int playing_now(void){ return ui_is_playing() || ota_pcm_running(&OTA_DEV); }
+/* Is sound really playing (playgate.h)? The UI's play state first, every source (the play key's prediction, the local
+ * player, Cadence, the Bluetooth DAC, AirPlay / Cast): shown paused = not playing, even with a substream left RUNNING (a
+ * paused stock player or Bluetooth sink can keep one open). With nothing loaded in the UI, a RUNNING substream counts
+ * only when its hw_ptr / appl_ptr moved since the previous read (the 300 ms tick keeps one fresh; `wait` = read twice
+ * 200 ms apart when there is none, for a tap). */
+static struct { pg_sub_t s[PG_SUB_MAX]; int n; uint32_t at; pg_reason_t last; char why[200]; } g_pcm_prev;
+static pg_reason_t play_gate(int wait, char *why, size_t cap){
+    if(why && cap) why[0] = 0;
+    int ui_play = ui_pp_icon_playing(ui_transport_playing());
+    const pb_snapshot *f = playback_effective();
+    int loaded = ui_receiver_active() || f->source != PB_SRC_LOCAL || home_np_peek(NULL, 0, NULL, 0, NULL);
+    if(ui_play || loaded){
+        pg_reason_t r = pg_decide(ui_play, !ui_play, NULL, 0, NULL, 0, NULL);
+        if(r == PG_UI && why) snprintf(why, cap, "ui (%s)", f->source != PB_SRC_LOCAL ? "remote source" : ui_receiver_active() ? "receiver" : "local");
+        return r;
+    }
+    uint32_t t = lv_tick_get(), age = t - g_pcm_prev.at;
+    if(g_pcm_prev.at && age < 100 && !wait){                          /* read moments ago (several gates per tick): same answer */
+        if(why && cap) snprintf(why, cap, "%s", g_pcm_prev.why);
+        return g_pcm_prev.last;
+    }
+    pg_sub_t now[PG_SUB_MAX]; int n = ota_pcm_sample(&OTA_DEV, now, PG_SUB_MAX), run = 0;
+    for(int i = 0; i < n; i++) run |= now[i].running;
+    pg_reason_t r = PG_IDLE; int which = -1;
+    if(run){
+        if(g_pcm_prev.at && age >= 100 && age <= 3000) r = pg_decide(0, 0, g_pcm_prev.s, g_pcm_prev.n, now, n, &which);
+        else if(wait){
+            pg_sub_t again[PG_SUB_MAX];
+            usleep(200000);
+            int n2 = ota_pcm_sample(&OTA_DEV, again, PG_SUB_MAX);
+            r = pg_decide(0, 0, now, n, again, n2, &which);
+            memcpy(now, again, sizeof again); n = n2; t = lv_tick_get();
+        } else { r = PG_PCM; }                                        /* no earlier read to compare: hold off one tick */
+    }
+    memcpy(g_pcm_prev.s, now, sizeof now); g_pcm_prev.n = n; g_pcm_prev.at = t ? t : 1;
+    g_pcm_prev.why[0] = 0;
+    if(r == PG_PCM){
+        if(which >= 0) snprintf(g_pcm_prev.why, sizeof g_pcm_prev.why, "pcm %s (hw_ptr %lu, appl_ptr %lu, moving)", now[which].path, now[which].hw_ptr, now[which].appl_ptr);
+        else snprintf(g_pcm_prev.why, sizeof g_pcm_prev.why, "pcm (RUNNING, not compared yet)");
+    }
+    g_pcm_prev.last = r;
+    if(why && cap) snprintf(why, cap, "%s", g_pcm_prev.why);
+    return r;
+}
+static int playing_now(void){ return play_gate(0, NULL, 0) != PG_IDLE; }
 static void dl_forget(lv_obj_t *o){
     if(o != g_dl_owner) return;
     g_dl_lbl = g_dl_bar = g_dl_cancel = g_dl_owner = NULL;
@@ -547,7 +594,11 @@ static void dl_tick(lv_timer_t *t){
     modal_close();
     settings_row_values_refresh();
     if(rc == OTA_OK){
-        if(playing_now()){ ui_toast(tr("Update ready. Install it in Settings.")); return; }   /* never restart under the music */
+        char why[200];
+        if(play_gate(1, why, sizeof why) != PG_IDLE){               /* never restart under the music */
+            fprintf(stderr, "ota: restart prompt held, playing: %s\n", why); fflush(stderr);
+            ui_toast(tr("Update ready. Install it in Settings.")); return;
+        }
         snprintf(body, sizeof body, tr("Cadence %s installs on restart. If it fails to start, the Disc goes back."), g_dl.pg.version);
         settings_restart_prompt(body);
     } else if(rc == OTA_E_CANCEL) ui_toast("Update cancelled");
@@ -753,7 +804,7 @@ void system_ota_auto_poll(void){
     bg_try();                                     /* a release found earlier but not downloaded yet (e.g. music started) */
     char pending[40];
     int eligible = ota_allowed() && ota_supported(&OTA_DEV) && ui_ota_idle() &&
-        !g_m && !atomic_load(&g_dl.state) && !ota_pcm_running(&OTA_DEV) && auto_wifi_up() &&
+        !g_m && !atomic_load(&g_dl.state) && !playing_now() && auto_wifi_up() &&
         !ota_pending(&OTA_DEV, pending, sizeof pending);
     if(!eligible){ system_ota_check_cancel_auto(); return; }
     if(atomic_load(&g_chk.state)) return;
@@ -874,7 +925,17 @@ void system_check_update_open(int v){
     }
     if(atomic_load(&g_dl.state) != 0){ ui_toast("Already updating"); return; }
     if(system_ota_ready(pv, sizeof pv)){                         /* "Update ready" > Install: a restart into the trial build */
-        if(playing_now()){ modal_simple(tr("Update ready"), tr("Pause the music first, then tap Install.")); return; }
+        char why[200];
+        if(play_gate(1, why, sizeof why) != PG_IDLE){
+            fprintf(stderr, "ota: Install refused, playing: %s\n", why); fflush(stderr);
+            modal_simple(tr("Update ready"), tr("Pause the music first, then tap Install.")); return;
+        }
+        {   /* for a Debug Mode log: a substream the UI's pause overruled (the 1.0.3 refusal on the Disc) */
+            pg_sub_t ss[PG_SUB_MAX]; int n = ota_pcm_sample(&OTA_DEV, ss, PG_SUB_MAX);
+            for(int i = 0; i < n; i++) if(ss[i].running)
+                fprintf(stderr, "ota: Install allowed (ui not playing); %s RUNNING, hw_ptr %lu, ignored\n", ss[i].path, ss[i].hw_ptr);
+            fflush(stderr);
+        }
         char n[140]; snprintf(n, sizeof n, tr("Cadence %s installs on restart. If it fails to start, the Disc goes back."), pv);
         settings_restart_prompt(n);
         return;

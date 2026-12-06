@@ -225,15 +225,11 @@ static uint32_t glyph_cp(const char *t){
     const unsigned char *u = (const unsigned char *)t;
     return ((uint32_t)(u[0] & 0x0F) << 12) | ((uint32_t)(u[1] & 0x3F) << 6) | (u[2] & 0x3F);
 }
-/* a one-glyph label filling a fixed box: its ink centred by padding (the label is the button) */
+/* a one-glyph label filling a fixed box: its ink centred by padding (the label is the button; ui_glyph_center_box) */
 static void glyph_box(lv_obj_t *l, const lv_font_t *f, int size){
     lv_obj_set_style_text_font(l, f, 0);
     lv_obj_set_size(l, size, size);
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    const char *t = lv_label_get_text(l);
-    int dy = is_glyph_text(t) ? ui_glyph_ink_dy(f, glyph_cp(t)) : 0;
-    int pt = size / 2 - lv_font_get_line_height(f) / 2 + dy;
-    lv_obj_set_style_pad_top(l, pt < 0 ? 0 : pt, 0);
+    ui_glyph_center_box(l);
 }
 /* the faces the kit uses for button text: 600 */
 static void button_face(lv_obj_t *l){
@@ -1651,42 +1647,24 @@ static void m3e_qs_tile(lv_obj_t *c, lv_obj_t *g, lv_obj_t *cap, int on, int tog
     if(cap) lv_obj_set_style_text_color(cap, C(s->on_sv), 0);
 }
 
-/* the drawer's player row: a full-width pill in the off tiles' surface (surface container high), the note in a primary
- * circle at the left end (the Home mini player's play key colours), title · artist in on-surface, the small play state
- * at the right end in on-surface-variant (graphic_eq while it plays, pause while paused); nothing loaded = dimmed */
-static void m3e_qs_player(lv_obj_t *pill, lv_obj_t *icon, lv_obj_t *text, lv_obj_t *state, int loaded, int playing){
+/* the drawer's player tab: the off tiles' surface (surface container high), the note in on-surface-variant, outlined;
+ * while it plays the note is filled and primary (the kit's "filled when active"); nothing loaded = dimmed */
+static void m3e_qs_player(lv_obj_t *tab, lv_obj_t *foot, lv_obj_t *icon, int loaded, int playing){
     const m3_scheme_t *s = S();
-    kit_isolate(pill);
-    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(pill, C(s->sch), 0);
-    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(pill, pressed(s->sch, s->on_surface), LV_STATE_PRESSED);
-    lv_obj_set_style_border_width(pill, 0, 0);
-    lv_obj_set_style_shadow_width(pill, 0, 0);
-    lv_obj_set_style_opa(pill, loaded ? LV_OPA_COVER : LV_OPA_50, 0);
-    squish(pill);
+    (void)foot;
+    kit_isolate(tab);
+    lv_obj_set_style_bg_color(tab, C(s->sch), 0);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(tab, pressed(s->sch, s->on_surface), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(tab, 0, 0);
+    lv_obj_set_style_shadow_width(tab, 0, 0);
+    lv_obj_set_style_opa(tab, loaded ? LV_OPA_COVER : LV_OPA_50, 0);
+    squish(tab);
     if(icon){
+        int on = loaded && playing;
         lv_label_set_text(icon, "\xEE\x8E\xA1");                     /* U+E3A1 audiotrack */
-        lv_obj_set_style_text_font(icon, &diskos_m3e_iconf_20, 0);
-        lv_obj_set_style_text_color(icon, C(s->on_primary), 0);
-        lv_obj_set_size(icon, 32, 32);
-        lv_obj_set_style_radius(icon, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(icon, C(s->primary), 0);
-        lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
-        lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_pad_top(icon, 0, 0);
-        lv_obj_align(icon, LV_ALIGN_LEFT_MID, 6, 0);
-        ui_glyph_center_ink(icon);
-    }
-    if(text){
-        lv_obj_set_style_text_font(text, TXT(ui_16), 0);
-        lv_obj_set_style_text_color(text, C(s->on_surface), 0);
-    }
-    if(state){
-        lv_label_set_text(state, !loaded ? "" : playing ? "\xEE\x86\xB8" : "\xEE\x80\xB4");   /* U+E1B8 graphic_eq, U+E034 pause */
-        lv_obj_set_style_text_font(state, &diskos_m3e_icon_20, 0);
-        lv_obj_set_style_text_color(state, C(s->on_sv), 0);
-        lv_obj_align(state, LV_ALIGN_RIGHT_MID, -14, 0);
+        lv_obj_set_style_text_font(icon, on ? &diskos_m3e_iconf_24 : &diskos_m3e_icon_24, 0);
+        lv_obj_set_style_text_color(icon, C(on ? s->primary : s->on_sv), 0);
     }
 }
 

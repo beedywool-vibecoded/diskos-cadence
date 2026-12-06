@@ -25,8 +25,14 @@ m3_loader_test: m3_loader_test.c ../m3_loader_geom.h ../m3_loader_shapes.inc
 cadence_test: ../cadence_proto.c ../dispname.c cadence_test.c ../cadence_proto.h ../dispname.h
 	$(CC) $(CFLAGS) -I.. ../cadence_proto.c ../dispname.c cadence_test.c -o $@
 
+playgate_test: ../playgate.c playgate_test.c ../playgate.h
+	$(CC) $(CFLAGS) -I.. ../playgate.c playgate_test.c -o $@
+
+gesture_test: ../gesture.c gesture_test.c ../gesture.h
+	$(CC) $(CFLAGS) -I.. ../gesture.c gesture_test.c -lm -o $@
+
 .PHONY: run clean
-run: config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test
+run: config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test playgate_test gesture_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
@@ -38,6 +44,10 @@ run: config_test playstate_test m3_color_test m3_loader_test cadence_test btsink
 	./cadence_test
 	@echo "--- btsink ---"
 	./btsink_test
+	@echo "--- playgate ---"
+	./playgate_test
+	@echo "--- gesture ---"
+	./gesture_test
 
 clean:
-	rm -f config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test
+	rm -f config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test playgate_test gesture_test

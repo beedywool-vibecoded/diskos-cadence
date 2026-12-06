@@ -1,0 +1,7 @@
+method return time=2 sender=:1.5 -> destination=:1.91 serial=3 reply_serial=2
+   array [
+      dict entry(
+         string "Status"
+         variant             string "paused"
+      )
+   ]

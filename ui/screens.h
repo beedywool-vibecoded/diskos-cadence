@@ -314,6 +314,10 @@ void ui_pp_tap_hint(void);       /* call on a play/pause tap: show the predicted
 void ui_pp_glyph(lv_obj_t *label, int playing);   /* set a play/pause glyph (play optically centred) */
 int  ui_glyph_ink_dy(const lv_font_t *f, uint32_t cp);   /* offset that centres a glyph's ink in its line */
 void ui_glyph_center_ink(lv_obj_t *label);                /* a one-icon label centred by its ink */
+void ui_glyph_center_box(lv_obj_t *label);                /* a one-icon label filling its fixed box: its ink centred exactly (padding) */
+void ui_glyph_center_box_opt(lv_obj_t *label, int optical);   /* the same, optical 1 = by the ink's weighted centroid across (the play triangle) */
+int  ui_glyph_ink_dx(const lv_font_t *f, uint32_t cp);   /* offset that centres a glyph's ink across its advance */
+int  ui_glyph_optical_dx(const lv_font_t *f, uint32_t cp);   /* ink box to centroid, across (px) */
 int  ui_pp_icon_playing(int real_playing);   /* returns the play/pause glyph state: prediction if held, else real */
 /* A song that is loading (main.c): from the tap (or next / previous, or a Cadence song asked for) to the first audio.
  * ui_load_begin before the play frame is sent (kind: "Library", "next", "previous", "Cadence"...); the play key shows

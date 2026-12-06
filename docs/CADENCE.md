@@ -1495,6 +1495,105 @@ the button"):
   (tap, the drawer going up, Now Playing, Back to Home). Preview: `DISKOS_PREVIEW_IDLE=1` starts the fake player with
   nothing loaded.
 
+1.0.4 (epoch 5), from the owner's report on 1.0.3 (the Quick Settings pill, "Pause the music first" while paused,
+scrolling not smooth, scrolls taken for Back, the Bluetooth DAC showing an old song):
+
+- **Quick Settings: the player tab.** The full-width pill is gone. A small tab (64 x 32, 8 px extra click area: an 80 x 48
+  touch target) sits centred above the brightness bar: round top, nearly flat bottom (a 4 px radius foot), one
+  Material Symbols Rounded icon (audiotrack), filled and primary while a song plays, outlined while paused. Nothing
+  loaded: 50 % and not clickable; the tab is always there, so the layout never moves. It fits every tile count and the
+  transport row (the stack's top is 48 px instead of 44 px: tab at y 8 with the transport row and five tiles, where
+  the circle's edge is at x 127 and the tab spans 148..212), so the 1.0.3 rule that hid the pill is gone. A tap still
+  closes the drawer onto Now Playing and Back returns where the drawer was pulled from. Terminal has no tab (it lays
+  the drawer out itself). Screenshots: `qs-tab-playing.png`, `qs-tab-paused.png`, `qs-tab-nothing-loaded.png`,
+  `qs-tab-transport.png`, `qs-tab-6-tiles.png`, `qs-tab-tap-1..4.png` (tap, Now Playing, Back).
+- **Icons centred on their ink.** LVGL centres a label's line box, not its glyph: a Material icon's ink sits where its
+  font's ascent and descent put it (1.5 to 3 px high in a 46 to 56 px key), and a content-sized label centred in a
+  button inherits that. `ui_glyph_center_box()` (fixed-size labels) now pads from the glyph's own metrics (box_w,
+  box_h, ofs_x, ofs_y against line height and baseline) so the ink box is centred exactly in the label's box, translate
+  cleared; the play triangle is centred by its weighted centroid instead (`ui_glyph_optical_dx`, read from the glyph's
+  bitmap), so it looks centred, not its bounding box. The theme's `glyph_box` calls it, so do Now Playing's side keys
+  after their font switch and the Quick Settings transport keys. Measured on preview screenshots with
+  `tools/glyph_centre.py` (ink box centre / weighted centroid, px, + = right / down; crops in `centring/`):
+
+  | Icon | Before | After |
+  |---|---|---|
+  | QS player (1.0.3 pill, note in a 32 px circle) | 0.0 / 0.0 x, 0.0 y; centroid -0.5 x, -4.4 y (the note's head is low-left, its flag high) | tab: 0.0 x, 0.0 y; centroid -0.2 x, +0.8 y (playing, paused, nothing loaded, transport) |
+  | QS transport pause | 0.0 x, -3.0 y | 0.0 x, 0.0 y |
+  | QS transport previous / next | 0.0 x, -1.5 y | 0.0 x, +0.5 y (odd ink height in an even box) |
+  | QS tiles (Wi-Fi, Bluetooth, EQ, Search, Rescan) | 0.0 .. 0.5 | unchanged |
+  | Now Playing previous / next | +-0.5 x, +2.0 y | +-0.5 x, 0.0 y |
+  | Now Playing top chip (Cover only) | -1.5 x | -0.5 x |
+  | Now Playing heart, queue, output | 0.0 .. 0.5 | unchanged |
+  | Now Playing pause / play | pause 0.0; play not measured before | pause 0.0; play: box +3.0 x, centroid +0.4 x (optical) |
+  | Home mini player pause / play, search | 0.0; play box +2.0 x, centroid +0.7 x | unchanged (the play triangle was already placed by its centroid) |
+
+  The 0.5 px left are an odd-width ink in an even box (a half pixel cannot be drawn). Preview:
+  `DISKOS_PREVIEW_GLYPHS=1` (ui/preview/README.md).
+- **"Pause the music first" while paused.** Root cause: Install, the restart prompt and the automatic check and
+  download all asked `ota_pcm_running()`, which is true as soon as any `/proc/asound/card*/pcm*p/sub*/status` says
+  `state: RUNNING`. On the Disc the stock player most likely keeps its playback substream open and RUNNING through a pause (it
+  writes silence or simply does not stop the stream), so a paused Disc looked like it was playing. Now one gate
+  (`play_gate`, `ui/playgate.c`, `ui/tests/playgate_test.c`) decides:
+  1. the UI's own play state (the play key's, every source: local, Cadence, Cast, AirPlay, Bluetooth DAC) is playing:
+     playing;
+  2. something is loaded (a song on Home / Now Playing, a receiver, a source other than local) and the UI says paused:
+     not playing, whatever the PCM says;
+  3. nothing loaded: a substream counts only if it is RUNNING and its `hw_ptr` or `appl_ptr` moved between two reads
+     about 200 ms apart (Install and the restart prompt read twice; the background gates compare with the previous
+     tick's read, 0.1 to 3 s old, and hold off one tick when there is none).
+  Install logs which signal said playing: `ota: Install refused, playing: ui (local)` or `... playing: pcm
+  /proc/asound/card0/pcm0p/sub0/status (hw_ptr N, appl_ptr N, moving)`; an allowed Install under a RUNNING substream
+  logs `ota: Install allowed (ui not playing); <path> RUNNING, hw_ptr N, ignored`. The restart prompt logs
+  `ota: restart prompt held, playing: ...`.
+- **Smoother scrolling.** Measured in the preview with the new `scroll:` line (one per gesture, `DISKOS_M3E_FRAMETIME=1`
+  or Debug Mode): Songs, Artists and Settings all ran at 29 to 31 frames a second with 33 to 61 ms between frames,
+  while one redraw cost 0.13 to 0.20 ms (82 000 to 86 000 px, the list's area) and LVGL's whole pass 0.06 to 0.7 ms.
+  No full-screen invalidation, no per-frame relayout: the cause is the tick. LVGL redraws and steps animations every
+  33 ms (LV_DEF_REFR_PERIOD), and a fling moves the list by a fixed step per animation tick, so the coast is 30 steps a
+  second with whatever jitter the loop adds. While a list moves under the finger or coasts (`ui/scrollfeel.c`), the
+  display refresh, the animation timer and a polled touch read now run every 16 ms, the fling's per-tick loss is 5 %
+  instead of 10 % (the same decay per second), and the fling's start speed is rescaled from "px per touch read" to
+  "px per 16 ms tick", so it travels as far and as fast as before. At rest everything goes back to 33 ms. After: 60 to
+  66 frames a second, longest gap 16 to 17 ms (one 44 ms gap, a cover load). `DISKOS_SCROLL_FAST=0` turns it off for an
+  A/B. On the Disc a redraw is about ten times the PC's; if it exceeds 16 ms the frames simply come as fast as they
+  can (the `scroll:` line says so).
+- **Strict edge swipes.** The owner's log showed thumb scrolls near the left edge taken for Back (`TAP x=0 y=155` then
+  `BACK swipe sx=11 dx=318 dy=0`: the panel's first sample at the glass edge, and a rule that looked only at the end
+  points). `ui/gesture.c` (`ui/tests/gesture_test.c`, recorded-style paths) now asks of Back: a start within 34 px of the
+  round left edge (measured from the circle at that row), a direction read over the first 24 px of travel that is to the
+  right with |dx| >= 2.5 |dy|, still that steep at the end, dx >= 90, no sample jumping more than 140 px (the glitch),
+  and no list scroll under the gesture. Once Back (or Home) is recognised mid-gesture the list lets go
+  (`lv_indev_wait_release`); once a list scrolls, Back is off. Home: from the bottom band, early direction up, steep;
+  the Quick Settings pull: from the top 40 px, early direction down (or 12 px steep before it is decided), no scroll.
+  Now Playing's left / right page swipe needs a horizontal early direction. A refused Back logs `BACK refused sx= sy=
+  dx= dy= dir= jump= scrolled=`.
+- **Bluetooth DAC: "Phone audio".** A phone playing a video or a Reel streams A2DP while its media player (the music app
+  AVRCP still reports) says paused, or has no player at all, so Now Playing showed the last song, paused, while sound
+  came out. The Disc now also watches `org.bluez.MediaTransport1` (State `active` / `idle` / `pending`) and the
+  ObjectManager's InterfacesAdded / Removed, and keeps Device1's Alias (else Name). When the transport is active while
+  the player is paused or stopped for 5 s (at once when there is no player), Now Playing shows "Phone audio" and the
+  phone's name, the generic note, no time, no ring, no previous / next, and only a pause key (it sends AVRCP Pause, no
+  optimistic flip). It returns to the song when the player says playing or reports a new song, and a stream going idle
+  shows the last song paused again. A player replaced (`player0` gone, `player1` added) keeps the transport and the
+  phone's name. `ui/btsink_proto.c` (`bsk_phone_audio`, tests in `ui/tests/btsink_test.c`), preview run with
+  `ui/preview/fakedbus/`: `bluetooth-dac-1-last-track.png` (paused song, stream just started),
+  `bluetooth-dac-2-phone-audio.png`, `bluetooth-dac-3-track-again.png`.
+
+To check on the Disc (the preview cannot):
+- the tab and its icon on the real panel (sharpness of the 0.5 px cases); a tap from each screen, Back after it;
+- Install while paused on a local song: allowed, and in Debug Mode the `ota: Install allowed ...; ... RUNNING` line
+  confirms the paused-but-RUNNING substream (the root cause above, so far inferred from the symptom); while nothing is loaded and nothing plays, the
+  pointers should be still; while the Disc plays, `Install refused, playing: ui (local)`;
+- `scroll:` lines in Debug Mode on Songs (a long list) while dragging and flinging: fps, redraw ms on the X2000, and
+  whether a fling coasts as far as in 1.0.3;
+- edge swipes: Back from the left edge at several heights; thumb scrolls near the edge must log `BACK refused`; Home
+  from the bottom, the drawer pull from the top;
+- Bluetooth DAC with a phone: `dbus-monitor` on the Disc's system bus with the transport rule (is MediaTransport1's
+  State sent as PropertiesChanged by the Disc's BlueZ?), the 5 s delay against a Reel's start, Device1 Alias, whether
+  AVRCP Pause reaches a video app, InterfacesRemoved when the phone's music app quits, and the bluealsa PCM (not used:
+  the transport's State is enough if BlueZ sends it).
+
 Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
 there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key

@@ -37,7 +37,7 @@ typedef struct { pid_t pid; int fd; size_t len; char line[1024]; bsk_parser p; }
 static child_t g_mon = { -1, -1 }, g_q = { -1, -1 };
 static pid_t g_reap[6];
 static bsk_state g_s;
-static int g_active, g_published;
+static int g_active, g_published, g_phone;
 static int64_t g_mon_retry, g_pos_t, g_query_t;
 static unsigned g_pos_gen, g_seen_gen;
 static char g_queried[BSK_PATH];
@@ -120,16 +120,35 @@ static void monitor_start(void){
     char sys[] = "--system";
     char rule[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
                   "arg0='org.bluez.MediaPlayer1'";
-    char *const argv[] = { "dbus-monitor", sys, rule, NULL };
+    char rule_tp[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
+                     "arg0='org.bluez.MediaTransport1'";   /* the A2DP stream: State active / idle */
+    char rule_om[] = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'";   /* players come and go */
+    char *const argv[] = { "dbus-monitor", sys, rule, rule_tp, rule_om, NULL };
     g_mon.pid = spawn(DBUS_MONITOR, argv, &g_mon.fd);
     memset(&g_mon.p, 0, sizeof g_mon.p); g_mon.len = 0;
     if(g_mon.pid > 0) LOG("watching the phone's player (pid %d)", (int)g_mon.pid);
 }
 static void publish(void){
-    if(!g_s.path[0]){ if(g_published){ playback_set_remote(PB_SRC_BTSINK, NULL); g_published = 0; } return; }
+    int phone = bsk_phone_audio(&g_s, (long)now_ms());
+    if(phone != g_phone){
+        g_phone = phone;
+        LOG("%s", phone ? "phone audio: the stream flows with the player paused or gone (a video, a Reel): its song is not shown"
+                        : "the player's song again");
+    }
+    if(!g_s.path[0] && !phone){ if(g_published){ playback_set_remote(PB_SRC_BTSINK, NULL); g_published = 0; } return; }
     pb_remote_state r; memset(&r, 0, sizeof r);
     r.active = 1;
     r.v.have_track = 1;
+    if(phone){                                                    /* a neutral view: no stale song, no progress */
+        const char *who = bsk_phone_name(&g_s);
+        snprintf(r.v.title, sizeof r.v.title, "Phone audio");
+        snprintf(r.v.artist, sizeof r.v.artist, "%s", who[0] ? who : "Bluetooth");
+        snprintf(r.v.path, sizeof r.v.path, "bt:phone");
+        r.v.playing = 1;                                          /* sound is coming out */
+        snprintf(r.v.dest, sizeof r.v.dest, "Bluetooth");
+        if(playback_set_remote(PB_SRC_BTSINK, &r) == 0) g_published = 1;
+        return;
+    }
     snprintf(r.v.title, sizeof r.v.title, "%s", g_s.title[0] ? g_s.title : g_s.name[0] ? g_s.name : "Phone");
     snprintf(r.v.artist, sizeof r.v.artist, "%s", g_s.artist);
     snprintf(r.v.album, sizeof r.v.album, "%s", g_s.album);
@@ -143,13 +162,15 @@ static void publish(void){
 static void go_inactive(void){
     child_stop(&g_mon); child_stop(&g_q);
     if(g_published){ playback_set_remote(PB_SRC_BTSINK, NULL); g_published = 0; }
-    bsk_init(&g_s, NULL); g_queried[0] = 0; g_active = 0;
+    bsk_init(&g_s, NULL); g_queried[0] = 0; g_active = 0; g_phone = 0;
     LOG("off");
 }
 static int sink(pb_cmd cmd, long arg){
     (void)arg;
     if(!g_active || !path_ok(g_s.path)) return -1;
-    const char *m = cmd == PB_CMD_TOGGLE ? (bsk_playing(&g_s) ? "org.bluez.MediaPlayer1.Pause" : "org.bluez.MediaPlayer1.Play")
+    if(g_phone && cmd != PB_CMD_TOGGLE) return -1;     /* "Phone audio": the player's next / previous would act on a song not heard */
+    /* "Phone audio": only Pause (to whatever the phone routes it to); a Play would start the paused song over the video */
+    const char *m = cmd == PB_CMD_TOGGLE ? (g_phone || bsk_playing(&g_s) ? "org.bluez.MediaPlayer1.Pause" : "org.bluez.MediaPlayer1.Play")
                   : cmd == PB_CMD_NEXT ? "org.bluez.MediaPlayer1.Next" : cmd == PB_CMD_PREV ? "org.bluez.MediaPlayer1.Previous" : NULL;
     if(!m) return -1;                                  /* seek: AVRCP has none; the volume is the Disc's own */
     char sys[] = "--system", typ[] = "--type=method_call", dest[] = "--dest=org.bluez", path[BSK_PATH], meth[64];
@@ -159,7 +180,7 @@ static int sink(pb_cmd cmd, long arg){
     if(pid <= 0) return -1;
     reap_later(pid);
     LOG("%s", strrchr(m, '.') + 1);
-    if(cmd == PB_CMD_TOGGLE){                          /* show it at once; the phone's Status confirms or corrects it */
+    if(cmd == PB_CMD_TOGGLE && !g_phone){              /* show it at once; the phone's Status confirms or corrects it */
         long p = bsk_position_now(&g_s, (long)(now_ms() - g_pos_t));
         snprintf(g_s.status, sizeof g_s.status, "%s", bsk_playing(&g_s) ? "paused" : "playing");
         g_s.position_ms = p; g_pos_t = now_ms();
@@ -172,6 +193,7 @@ void btsink_init(void){
     playback_set_remote_sink(PB_SRC_BTSINK, sink);
 }
 int btsink_active(void){ return g_active; }
+int btsink_phone_audio(void){ return g_active && g_phone; }
 void btsink_tick(void){
     reap();
     if(g_test_mode < 0) g_test_mode = getenv("DISKOS_PREVIEW_BTSINK") != NULL;
@@ -188,6 +210,12 @@ void btsink_tick(void){
     if(g_s.path[0] && strcmp(g_queried, g_s.path) && g_q.pid <= 0) query_start(g_s.path);
     if(strcmp(before, g_s.path)) LOG("player %s", g_s.path[0] ? g_s.path : "(none)");
     if(g_s.pos_gen != g_pos_gen){ g_pos_gen = g_s.pos_gen; g_pos_t = t; }
+    {   /* the clock runs from the moment the player starts: a paused Position is not moved on by the time paused */
+        static int was_playing;
+        int pl = bsk_playing(&g_s);
+        if(pl && !was_playing) g_pos_t = t;
+        was_playing = pl;
+    }
     if(g_s.gen != g_seen_gen){
         g_seen_gen = g_s.gen;
         LOG("%s: \"%s\" by \"%s\" (%s) %ld/%ld ms", g_s.status[0] ? g_s.status : "?", g_s.title, g_s.artist, g_s.album,

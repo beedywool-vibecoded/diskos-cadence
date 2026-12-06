@@ -1,0 +1,70 @@
+method return time=1 sender=:1.5 -> destination=:1.90 serial=12 reply_serial=2
+   array [
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Alias"
+                     variant                         string "Pixel 8"
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0"
+         array [
+            dict entry(
+               string "org.bluez.MediaPlayer1"
+               array [
+                  dict entry(
+                     string "Name"
+                     variant                         string "YouTube Music"
+                  )
+                  dict entry(
+                     string "Status"
+                     variant                         string "paused"
+                  )
+                  dict entry(
+                     string "Position"
+                     variant                         uint32 83000
+                  )
+                  dict entry(
+                     string "Track"
+                     variant                         array [
+                           dict entry(
+                              string "Title"
+                              variant                                  string "Idol"
+                           )
+                           dict entry(
+                              string "Artist"
+                              variant                                  string "YOASOBI"
+                           )
+                           dict entry(
+                              string "Duration"
+                              variant                                  uint32 213000
+                           )
+                        ]
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/sep1/fd0"
+         array [
+            dict entry(
+               string "org.bluez.MediaTransport1"
+               array [
+                  dict entry(
+                     string "State"
+                     variant                         string "active"
+                  )
+               ]
+            )
+         ]
+      )
+   ]
