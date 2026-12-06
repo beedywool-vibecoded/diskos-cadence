@@ -3,7 +3,9 @@
 /* Host preview only: a stand-in for the stock mq_player, on the same POSIX message queues the real UI uses (ipc.c).
  * It speaks the subset of the frame protocol the UI needs to show music (docs/COMMAND_MAP.md):
  *   in  (/player): 0100 play list, 0201 play/pause/next/prev, 0202 state request, 0103 seek, 0104 love, 0715 volume,
- *                  0657 source mode (echoed as a607). Anything else is accepted and ignored.
+ *                  0657 source mode (echoed as a607), 0102 play mode (4 = Single: stop at the song's end). A 0100 play of
+ *                  list type 5 plays diskOS's reserved slot (song.db CUSTOM_PLAYLIST, PLAYLIST_ID -1000: a book or a
+ *                  Cadence song) as a one-song queue. Anything else is accepted and ignored.
  *   out (/ui):     a202 state + song JSON, a103 position (twice a second while playing), a714 volume, a607 mode,
  *                  aa23 screen on/off (the power key).
  * The songs are the sandbox's card (out/preview/root/preview/songs.tsv, written by mksandbox.py). No audio plays.
@@ -21,13 +23,15 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include "sqlite3.h"
 
 #define MAXSONGS 64
 typedef struct { char path[256], title[128], artist[128], album[128]; long dur; int id; } song_t;
 static song_t S[MAXSONGS];
 static int g_n, g_cur, g_playing, g_love[MAXSONGS], g_volume = 60, g_screen = 1;
 static int g_list[MAXSONGS], g_list_n;   /* the queue: indexes into S */
-static int g_qpos;
+static int g_qpos, g_single;
+#define SLOT (MAXSONGS - 1)   /* S[SLOT]: the reserved slot's song */
 static long g_pos;
 static mqd_t g_tx = (mqd_t)-1, g_rx = (mqd_t)-1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -38,7 +42,7 @@ static void load_songs(void){
     FILE *f = fopen("/preview/songs.tsv", "r");   /* mapped into the sandbox by host_shim.c */
     if(!f){ fprintf(stderr, "fake player: no /preview/songs.tsv in the sandbox\n"); return; }
     char line[1024];
-    while(g_n < MAXSONGS && fgets(line, sizeof line, f)){
+    while(g_n < SLOT && fgets(line, sizeof line, f)){
         line[strcspn(line, "\r\n")] = 0;
         char *fld[6] = {0}; int k = 0; char *p = line;
         while(k < 6){ fld[k++] = p; p = strchr(p, '\t'); if(!p) break; *p++ = 0; }
@@ -93,6 +97,27 @@ static void go_to_locked(int qpos){
     if(g_list_n <= 0) return;
     g_qpos = (qpos % g_list_n + g_list_n) % g_list_n; g_cur = g_list[g_qpos]; g_pos = 0;
 }
+/* the reserved slot's first row, read fresh from song.db on each type-5 play (as the stock player does) */
+static int load_slot_locked(void){
+    sqlite3 *d; sqlite3_stmt *st; int ok = 0;
+    if(sqlite3_open_v2("/usr/data/fiio/db/song.db", &d, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK){ sqlite3_close(d); return 0; }
+    if(sqlite3_prepare_v2(d, "SELECT PATH, IFNULL(TITLE,''), IFNULL(ARTIST,''), IFNULL(ALBUM,''), IFNULL(DURATION,0) FROM CUSTOM_PLAYLIST"
+                             " WHERE PLAYLIST_ID=-1000 ORDER BY ID LIMIT 1", -1, &st, NULL) == SQLITE_OK){
+        if(sqlite3_step(st) == SQLITE_ROW){
+            song_t *s = &S[SLOT];
+            snprintf(s->path, sizeof s->path, "%s", (const char *)sqlite3_column_text(st, 0));
+            snprintf(s->title, sizeof s->title, "%s", (const char *)sqlite3_column_text(st, 1));
+            snprintf(s->artist, sizeof s->artist, "%s", (const char *)sqlite3_column_text(st, 2));
+            snprintf(s->album, sizeof s->album, "%s", (const char *)sqlite3_column_text(st, 3));
+            s->dur = (long)sqlite3_column_int64(st, 4);
+            if(s->dur <= 0 || s->dur >= 86400000) s->dur = 180000;
+            s->id = 900000; ok = 1;
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(d);
+    return ok;
+}
 static void handle(const char *f, int n){
     char tag[5] = {0}; if(n < 8) return; memcpy(tag, f, 4);
     unsigned v = 0; if(n >= 12){ char h[5] = { f[8], f[9], f[10], f[11], 0 }; v = (unsigned)strtoul(h, 0, 16); }
@@ -107,6 +132,11 @@ static void handle(const char *f, int n){
         char h[9]; memcpy(h, f + 8, 8); h[8] = 0; g_pos = strtol(h, 0, 16); send_pos_locked();
     } else if(!strcmp(tag, "0104")){ g_love[g_cur] = !g_love[g_cur]; send_state_locked(); }
     else if(!strcmp(tag, "0715")){ g_volume = (int)(v > 120 ? 120 : v); send_vol_locked(); }
+    else if(!strcmp(tag, "0102")){ g_single = v == 4; }
+    else if(!strcmp(tag, "0100") && n >= 16 && strtol((char[5]){ f[12], f[13], f[14], f[15], 0 }, 0, 16) == 5){
+        if(load_slot_locked()){ g_list[0] = SLOT; g_list_n = 1; g_qpos = 0; g_cur = SLOT; g_pos = 0; g_playing = 1; }
+        write_pcm_locked(); send_state_locked(); send_pos_locked();
+    }
     else if(!strcmp(tag, "0657")){ char m[16]; snprintf(m, sizeof m, "a607000C%04X", v); send_frame(m); }
     else if(!strcmp(tag, "0100") && n >= 16){
         char h[5] = { f[8], f[9], f[10], f[11], 0 }; int idx = (int)strtol(h, 0, 16);
@@ -134,7 +164,10 @@ static void *player_thread(void *arg){
         pthread_mutex_lock(&g_mu);
         if(g_playing && g_n){
             g_pos += (long)(t - last);
-            if(g_pos >= S[g_cur].dur){ go_to_locked(g_qpos + 1); send_state_locked(); }
+            if(g_pos >= S[g_cur].dur){
+                if(g_single){ g_pos = S[g_cur].dur; g_playing = 0; write_pcm_locked(); send_state_locked(); send_pos_locked(); }   /* Single: stops at the end */
+                else { go_to_locked(g_qpos + 1); send_state_locked(); }
+            }
             if(t - last_pos >= 500){ send_pos_locked(); last_pos = t; }
         }
         last = t;
@@ -169,10 +202,23 @@ static void stand_in_process(void){
     FILE *f = fopen("/tmp/.diskos_launch_status", "w");
     if(f){ fprintf(f, "guard=1 local=1 pid=%d\n", (int)pid); fclose(f); }
 }
+/* the stock player creates its playlist tables in song.db (docs/RE_CATALOGUE.md); the reserved slot lives there */
+static void stock_tables(void){
+    sqlite3 *d;
+    if(sqlite3_open_v2("/usr/data/fiio/db/song.db", &d, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK)
+        sqlite3_exec(d, "CREATE TABLE IF NOT EXISTS CUSTOM_PLAYLIST (ID INTEGER PRIMARY KEY AUTOINCREMENT, PLAYLIST_ID INTEGER,"
+                        " PATH TEXT, NAME TEXT, TITLE TEXT, ALBUM TEXT, ARTIST TEXT, GENRE TEXT, DISC INTEGER, TRACK INTEGER,"
+                        " IS_CUE INTEGER, IS_ISO INTEGER, IS_DSD INTEGER, OFFSET BIGINT, DURATION BIGINT, ALBUM_ARTIST TEXT,"
+                        " UNIQUE(PLAYLIST_ID,PATH,TRACK));"
+                        "CREATE TABLE IF NOT EXISTS CUSTOM_PLAYLIST_INDEX (LIST_ID INTEGER PRIMARY KEY, LIST_NAME TEXT, M3U_PATH TEXT);",
+                     0, 0, 0);
+    sqlite3_close(d);
+}
 void preview_mq_cleanup(void);   /* host_shim.c */
 void fake_player_start(void){
     static int started; if(started) return; started = 1;
     load_songs();
+    stock_tables();
     stand_in_process();
     preview_mq_cleanup(); atexit(preview_mq_cleanup);
     struct mq_attr pa = { .mq_maxmsg = 10, .mq_msgsize = 1024 }, ua = { .mq_maxmsg = 10, .mq_msgsize = 8192 };

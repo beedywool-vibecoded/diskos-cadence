@@ -40,6 +40,11 @@ Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>
 (write the screen after that many ms, default 3500, then exit), `DISKOS_PREVIEW_INPUT="2600 tap 180 300; 3000 drag
 300 180 60 180"` (scripted touches), `DISKOS_PREVIEW_ZOOM` (window scale, default 2), `DISKOS_PREVIEW_TRACK`,
 `DISKOS_PREVIEW_POS_MS`, `DISKOS_PREVIEW_PAUSED=1` (the fake player's start state), `DISKOS_PREVIEW_QUIET=1`.
+`DISKOS_PREVIEW_SHOTS="5000 a.png; 9000 b.png"` writes several screens in one run (it exits after the last), and
+`DISKOS_PREVIEW_INPUT` also takes `hold X Y` (a long press). `DISKOS_PREVIEW_NET=1` lets the UI open TCP connections
+to 127.0.0.1 only (anything else stays blocked) and stands in for Wi-Fi, for Cadence against `tools/cadence_mock.py`
+or a local Cadence server. A first argument opens a screen: `cadence`, or `cadence:` plus `link`, `sync`, `settings`,
+`songs`, `albums`, `liked` or `playlists`.
 The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
 
 ## How it is put together

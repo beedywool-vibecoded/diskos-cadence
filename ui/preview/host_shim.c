@@ -8,7 +8,8 @@
  *   (/proc/self, /dev/urandom, the time zone) are passed through.
  * - programs: exec only runs files inside the sandbox (only the preview build of diskos-artdec is there), so a
  *   `sh -c`, wpa_cli, hwclock or reboot just fails as "not found". system() and popen() never start anything.
- * - network: socket() is refused (Wi-Fi control, weather, Cast, AirPlay all see "no network").
+ * - network: socket() is refused (Wi-Fi control, weather, Cast, AirPlay all see "no network"); with
+ *   DISKOS_PREVIEW_NET=1, TCP to this PC's loopback only (the Cadence app against tools/cadence_mock.py).
  * - signals: kill() only reaches this process and its own children.
  * - message queues: /ui and /player get a per-process name, shared with preview/fake_player.c.
  * - touch: lv_evdev_create() returns the preview pointer (display.c) instead of opening /dev/input.
@@ -26,6 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -253,8 +257,24 @@ int __wrap_kill(pid_t pid, int sig){
 int __wrap_killpg(pid_t g, int sig){ return __wrap_kill(-g, sig); }
 
 /* ---- the rest of the machine: refused ---- */
-int __wrap_socket(int d, int t, int p){ (void)t; (void)p; char s[16]; snprintf(s, sizeof s, "domain %d", d);
+/* DISKOS_PREVIEW_NET=1: TCP sockets, connected only to this PC's loopback (the Cadence mock or a local Cadence server
+ * for the Cadence app); every other address is refused at connect(). Without it, no socket at all. */
+int __real_socket(int, int, int);
+int __real_connect(int, const struct sockaddr *, socklen_t);
+static int pv_net(void){ const char *v = getenv("DISKOS_PREVIEW_NET"); return v && v[0] == '1'; }
+int __wrap_socket(int d, int t, int p){
+    if(pv_net() && (d == AF_INET || d == AF_INET6) && (t & 0xf) == SOCK_STREAM) return __real_socket(d, t, p);
+    char s[16]; snprintf(s, sizeof s, "domain %d", d);
     pv_say("socket", s); errno = EACCES; return -1; }
+int __wrap_connect(int fd, const struct sockaddr *a, socklen_t l){
+    int ok = 0;
+    if(a && a->sa_family == AF_INET && l >= (socklen_t)sizeof(struct sockaddr_in))
+        ok = (ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr) >> 24) == 127;
+    else if(a && a->sa_family == AF_INET6 && l >= (socklen_t)sizeof(struct sockaddr_in6))
+        ok = IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)a)->sin6_addr);
+    if(ok) return __real_connect(fd, a, l);
+    pv_say("connect", "not loopback"); errno = ENETUNREACH; return -1;
+}
 int __wrap_reboot(int c){ (void)c; pv_say("reboot", ""); errno = EPERM; return -1; }
 int __wrap_mount(const char *s, const char *t, const char *f, unsigned long fl, const void *d){
     (void)s; (void)f; (void)fl; (void)d; pv_say("mount", t); errno = EPERM; return -1; }

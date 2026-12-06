@@ -7,7 +7,9 @@
  * Environment (see ui/preview/README.md):
  *   DISKOS_PREVIEW_HEADLESS=1       no window
  *   DISKOS_PREVIEW_SHOT=<file.png>  write the screen to this PNG after DISKOS_PREVIEW_SHOT_MS (default 3500) and exit
- *   DISKOS_PREVIEW_INPUT="<ms> tap X Y; <ms> drag X1 Y1 X2 Y2; ..."  scripted touches (milliseconds from start)
+ *   DISKOS_PREVIEW_INPUT="<ms> tap X Y; <ms> drag X1 Y1 X2 Y2; <ms> hold X Y; ..."  scripted touches (ms from start;
+ *                                   hold = a one-second long press)
+ *   DISKOS_PREVIEW_SHOTS="<ms> <file.png>; ..."  several screenshots at those times, then exit after the last
  *   DISKOS_PREVIEW_ZOOM=<n>         window scale (default 2)
  * Window keys = the Disc's buttons: Up/Down volume, Space play/pause, Right/Left next/previous (double/triple press),
  * P power (screen off/on). Extras: Backspace = Back, Home = Home, F12 = PNG of the screen in the current folder. */
@@ -101,8 +103,8 @@ static void parse_input(const char *s){
         step_t st = {0}; char kind[8] = "";
         int used = 0;
         if(sscanf(s, " %u %7s %d %d%n", &st.at, kind, &st.x1, &st.y1, &used) >= 4){
-            st.kind = !strcmp(kind, "drag");
-            if(st.kind){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
+            st.kind = !strcmp(kind, "drag") ? 1 : !strcmp(kind, "hold") ? 2 : 0;
+            if(st.kind == 1){ int u2 = 0; sscanf(s + used, " %d %d%n", &st.x2, &st.y2, &u2); used += u2; }
             g_steps[g_nsteps++] = st;
         }
         s = strchr(s, ';'); if(s) s++;
@@ -112,11 +114,12 @@ static void ptr_read(lv_indev_t *in, lv_indev_data_t *data){
     (void)in;
     if(g_nsteps){
         uint32_t t = tick_cb() - g_start; data->state = LV_INDEV_STATE_RELEASED; data->point.x = g_mx; data->point.y = g_my;
+        /* (hold: pressed for a second at one place, past LVGL's long-press time) */
         for(int i = 0; i < g_nsteps; i++){
             step_t *s = &g_steps[i];
-            uint32_t len = s->kind ? 300 : 80;
+            uint32_t len = s->kind == 1 ? 300 : s->kind == 2 ? 1000 : 80;
             if(t >= s->at && t < s->at + len){
-                float k = s->kind ? (float)(t - s->at) / len : 0;
+                float k = s->kind == 1 ? (float)(t - s->at) / len : 0;
                 g_mx = s->x1 + (int)((s->x2 - s->x1) * k); g_my = s->y1 + (int)((s->y2 - s->y1) * k);
                 data->state = LV_INDEV_STATE_PRESSED; data->point.x = g_mx; data->point.y = g_my;
             }
@@ -170,6 +173,29 @@ static void scan_cb(lv_timer_t *t){
     if(access("/usr/data/fiio/db/song.db", F_OK) == 0 || ++tries > 60){ lv_timer_delete(t); return; }
     if(!scanner_active() && scanner_start() == 0){ fprintf(stderr, "[preview] indexing the sample songs\n"); lv_timer_delete(t); }
 }
+typedef struct { uint32_t at; char file[512]; } shot_t;
+static shot_t g_shots[24]; static int g_nshots;
+static void shots_cb(lv_timer_t *t){
+    uint32_t now = tick_cb() - g_start;
+    int left = 0;
+    for(int i = 0; i < g_nshots; i++){
+        if(!g_shots[i].file[0]) continue;
+        if(now >= g_shots[i].at){ lv_refr_now(NULL); shot_now(g_shots[i].file); fprintf(stderr, "[preview] shot %s\n", g_shots[i].file); g_shots[i].file[0] = 0; }
+        else left++;
+    }
+    if(!left){ lv_timer_delete(t); exit(0); }
+}
+static void parse_shots(const char *s){
+    while(s && *s && g_nshots < 24){
+        unsigned at; char f[512];
+        if(sscanf(s, " %u %511[^;]", &at, f) == 2){
+            size_t l = strlen(f); while(l && f[l - 1] == ' ') f[--l] = 0;
+            g_shots[g_nshots].at = at; snprintf(g_shots[g_nshots].file, sizeof g_shots[0].file, "%s", f); g_nshots++;
+        }
+        s = strchr(s, ';'); if(s) s++;
+    }
+    if(g_nshots) lv_timer_create(shots_cb, 50, NULL);
+}
 static void shot_cb(lv_timer_t *t){
     (void)t;
     lv_refr_now(NULL);
@@ -198,6 +224,7 @@ lv_display_t *fbpan_create(const char *dev){
     }
     lv_timer_create(scan_cb, 250, NULL);
     parse_input(getenv("DISKOS_PREVIEW_INPUT"));
+    parse_shots(getenv("DISKOS_PREVIEW_SHOTS"));
     if(getenv("DISKOS_PREVIEW_SHOT")){
         int ms = getenv("DISKOS_PREVIEW_SHOT_MS") ? atoi(getenv("DISKOS_PREVIEW_SHOT_MS")) : 3500;
         lv_timer_t *s = lv_timer_create(shot_cb, ms > 0 ? ms : 3500, NULL); lv_timer_set_repeat_count(s, 1);

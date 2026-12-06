@@ -59,7 +59,7 @@ WRAPS := open open64 openat fopen fopen64 freopen stat lstat stat64 lstat64 acce
   rename renameat chmod chown lchown truncate statvfs statfs readlink realpath symlink link creat utime utimes \
   utimensat fstatat mkdirat inotify_add_watch glob mkstemp mkstemps mkostemp mkdtemp mkfifo chdir scandir \
   execv execve execvp execvpe execl execlp system popen pclose posix_spawn posix_spawnp \
-  socket mq_open mq_unlink kill killpg reboot mount umount umount2 settimeofday clock_settime sethostname \
+  socket connect mq_open mq_unlink kill killpg reboot mount umount umount2 settimeofday clock_settime sethostname \
   lv_evdev_create
 comma := ,
 LDFLAGS := -pthread $(addprefix -Wl$(comma)--wrap=,$(WRAPS))
