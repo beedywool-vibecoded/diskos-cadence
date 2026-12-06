@@ -37,6 +37,10 @@ static void scrim_clip(lv_event_t *e)
     if (a.y1 <= layer->_clip_area.y1 && a.y2 >= layer->_clip_area.y2 &&
         a.x2 >= layer->_clip_area.x2 && a.x1 <= layer->_clip_area.x2)
         layer->_clip_area.x2 = a.x1 - 1;
+    /* the Quick Settings drawer comes down from the top: no scrim drawn under it */
+    else if (a.x1 <= layer->_clip_area.x1 && a.x2 >= layer->_clip_area.x2 &&
+             a.y1 <= layer->_clip_area.y1 && a.y2 >= layer->_clip_area.y1)
+        layer->_clip_area.y1 = a.y2 + 1;
 }
 static int s_current = SCR_HOME;
 /* Permanent drawing figures. Keep existing assignments when adding screens. */
@@ -89,6 +93,7 @@ static lv_obj_t *screen_make_root(lv_obj_t *parent)
 static void root_rest(lv_obj_t *o)
 {
     lv_obj_set_x(o, 0);
+    lv_obj_set_y(o, 0);
     lv_obj_set_style_opa(o, LV_OPA_COVER, 0);
     lv_obj_set_style_transform_scale_x(o, 256, 0);
     lv_obj_set_style_transform_scale_y(o, 256, 0);
@@ -169,6 +174,118 @@ static void screen_leave(int from, int to)
     if(from == SCR_NPHUB && to != from) nphub_poll_sync(0);
 }
 
+/* ---- the Quick Settings drawer ----------------------------------------------------------------
+ * It comes down from the top over the screen it covers, following the finger during the pull (screen_drawer_drag,
+ * from main.c's touch loop), and settles open (emphasized decelerate, 300 ms) or springs back up (accelerate,
+ * 200 ms); a close slides it back up. A light scrim fades in over the screen beneath, clipped to the part the drawer
+ * does not cover. Only the drawer moves (its y), so LVGL redraws the strip it passed over, the scrim only while it
+ * fades. The screen state changes at once (input goes to the drawer from the first frame); the animations only move
+ * pixels, and with Animations off it opens and closes at once, as before. */
+#define SCR_H 360
+#define DRAWER_OPEN_MS  300
+#define DRAWER_CLOSE_MS 200
+#define DRAWER_SCRIM    56     /* ~22 %: light */
+static int s_drawer_live;      /* a pull has the drawer on screen, following the finger, not yet open */
+static int s_drawer_built;     /* that pull built the drawer's tiles (the open does not build them again) */
+static int s_drawer_from = -SCR_H;
+static void exec_y(void *o, int32_t v){ lv_obj_set_y((lv_obj_t *)o, v); }
+static void exec_scrim(void *o, int32_t v){   /* in four steps (the ends exact): see screen_drawer_drag */
+    if (v > 0 && v < DRAWER_SCRIM) v = v / (DRAWER_SCRIM / 4) * (DRAWER_SCRIM / 4);
+    if (lv_obj_get_style_opa((lv_obj_t *)o, 0) != v) lv_obj_set_style_opa((lv_obj_t *)o, (lv_opa_t)v, 0);
+}
+static void drawer_anim(lv_obj_t *o, lv_anim_exec_xcb_t cb, int from, int to, uint32_t ms, int open,
+                        lv_anim_completed_cb_t done){
+    lv_anim_delete(o, cb);
+    lv_anim_t a; lv_anim_init(&a);
+    lv_anim_set_var(&a, o);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, ms);
+    lv_anim_set_exec_cb(&a, cb);
+    lv_anim_set_path_cb(&a, lv_anim_path_custom_bezier3);
+    if (open) lv_anim_set_bezier3_param(&a, 51, 717, 102, 1024);   /* the kit's emphasized decelerate (0.05, 0.7, 0.1, 1) */
+    else      lv_anim_set_bezier3_param(&a, 307, 0, 819, 154);    /* the kit's accelerate (0.3, 0, 0.8, 0.15) */
+    if (done) lv_anim_set_completed_cb(&a, done);
+    lv_anim_start(&a);
+}
+static void drawer_scrim(lv_obj_t *drawer, int opa){
+    if (!s_scrim) return;
+    s_scrim_panel = drawer;
+    if (lv_obj_get_style_opa(s_scrim, 0) != opa) lv_obj_set_style_opa(s_scrim, (lv_opa_t)opa, 0);
+    if (lv_obj_has_flag(s_scrim, LV_OBJ_FLAG_HIDDEN)) lv_obj_clear_flag(s_scrim, LV_OBJ_FLAG_HIDDEN);
+    if (lv_obj_get_index(drawer) != (int32_t)lv_obj_get_child_count(lv_obj_get_parent(drawer)) - 1 ||
+        lv_obj_get_index(s_scrim) != lv_obj_get_index(drawer) - 1) {
+        lv_obj_move_foreground(s_scrim);
+        lv_obj_move_foreground(drawer);   /* scrim over the screen beneath, drawer over both */
+    }
+}
+static int drawer_scrim_at(int y){ return DRAWER_SCRIM * (SCR_H + y) / SCR_H; }
+static void drawer_transition(int from, int to, lv_obj_t *nw, lv_obj_t *od){
+    if (to == SCR_QUICK) {                          /* open: down to rest over the static screen */
+        int y = s_drawer_from < -SCR_H ? -SCR_H : s_drawer_from > 0 ? 0 : s_drawer_from;
+        if (od && od != nw) { lv_obj_clear_flag(od, LV_OBJ_FLAG_HIDDEN); }
+        lv_obj_clear_flag(nw, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(nw, y);
+        drawer_scrim(nw, drawer_scrim_at(y));
+        s_push_hide = (od && from != to) ? from : -1;   /* hide the covered screen when it is down */
+        uint32_t ms = (uint32_t)(DRAWER_OPEN_MS * (0 - y) / SCR_H);
+        if (ms < 120) ms = 120;
+        drawer_anim(s_scrim, exec_scrim, drawer_scrim_at(y), DRAWER_SCRIM, ms, 1, NULL);
+        drawer_anim(nw, exec_y, y, 0, ms, 1, anim_done_push);
+    } else {                                        /* close: back up, uncovering the static screen */
+        lv_obj_set_y(nw, 0);
+        lv_obj_clear_flag(nw, LV_OBJ_FLAG_HIDDEN);
+        if (!od) { show_raw(to); return; }
+        lv_obj_clear_flag(od, LV_OBJ_FLAG_HIDDEN);
+        drawer_scrim(od, DRAWER_SCRIM);
+        drawer_anim(s_scrim, exec_scrim, DRAWER_SCRIM, 0, DRAWER_CLOSE_MS, 0, NULL);
+        drawer_anim(od, exec_y, 0, -SCR_H, DRAWER_CLOSE_MS, 0, anim_done_hide);
+    }
+    ui_np_title_scroll(ui_screen_backlight_on());
+}
+/* the pull: the drawer's bottom edge at the finger (dy px below where it touched). 0 = not taken (Animations off, or
+ * the drawer is not what this screen pulls down): the release then decides as before. */
+int screen_drawer_drag(int dy){
+    if (!s_anim || s_current == SCR_QUICK || s_current == SCR_SAVER || !s_roots[SCR_QUICK]) return 0;
+    lv_obj_t *q = s_roots[SCR_QUICK], *cur = s_roots[s_current];
+    if (!s_drawer_live) {
+        s_drawer_live = 1;
+        if (!s_drawer_built) { quicksettings_build(); s_drawer_built = 1; }
+        kit_pass(q);
+        lv_anim_delete(q, NULL); root_rest(q);
+        lv_obj_set_y(q, -SCR_H);
+        lv_obj_clear_flag(q, LV_OBJ_FLAG_HIDDEN);
+        if (cur) lv_obj_clear_flag(cur, LV_OBJ_FLAG_HIDDEN);
+    }
+    int y = dy - SCR_H;
+    if (y > 0) y = 0;
+    if (y < -SCR_H) y = -SCR_H;
+    if (s_scrim) lv_anim_delete(s_scrim, NULL);
+    if (lv_obj_get_y(q) != y) lv_obj_set_y(q, y);
+    /* during the pull the scrim deepens in four steps: between them only the strip the drawer passed is redrawn,
+     * not the whole screen under a changing scrim */
+    drawer_scrim(q, drawer_scrim_at(y) / (DRAWER_SCRIM / 4) * (DRAWER_SCRIM / 4));
+    return 1;
+}
+int screen_drawer_live(void){ return s_drawer_live; }
+static void drawer_cancel_done(lv_anim_t *a){
+    lv_obj_t *q = (lv_obj_t *)a->var;
+    if (s_drawer_live || s_current == SCR_QUICK) return;   /* pulled again, or opened meanwhile */
+    lv_obj_add_flag(q, LV_OBJ_FLAG_HIDDEN);
+    root_rest(q);
+    scrim_off();
+}
+/* the pull ended short of opening: the drawer springs back up */
+void screen_drawer_cancel(void){
+    if (!s_drawer_live) return;
+    s_drawer_live = s_drawer_built = 0;   /* the next pull builds the tiles afresh */
+    lv_obj_t *q = s_roots[SCR_QUICK];
+    int y = lv_obj_get_y(q);
+    uint32_t ms = (uint32_t)(DRAWER_CLOSE_MS * (SCR_H + y) / SCR_H);
+    if (!s_anim || ms < 60) { lv_anim_t t; lv_anim_init(&t); t.var = q; drawer_cancel_done(&t); return; }
+    drawer_anim(s_scrim, exec_scrim, drawer_scrim_at(y), 0, ms, 0, NULL);
+    drawer_anim(q, exec_y, y, -SCR_H, ms, 0, drawer_cancel_done);
+}
+
 /* Slide between screens. dir = +1 push (new from right), -1 pop (new from left). */
 static void transition(int from, int to, int dir)
 {
@@ -185,7 +302,8 @@ static void transition(int from, int to, int dir)
     else if (to == SCR_SETLIST) setlist_refresh();          /* one category's rows, rebuilt per entry */
     else if (to == SCR_SETTING_DETAIL) setting_detail_refresh();  /* stay live if changed elsewhere (e.g. drawer EQ) */
     else if (to == SCR_QSCONFIG) qsconfig_refresh();        /* tile picker, rebuilt per entry */
-    else if (to == SCR_QUICK) quicksettings_build();        /* drawer rebuilt from config on every open */
+    else if (to == SCR_QUICK && !s_drawer_built) quicksettings_build();   /* drawer rebuilt from config on every open
+                                                                             * (the pull that brings it down built it) */
     else if (to == SCR_EQ) eqcustom_refresh();              /* re-resolve edited USER slot */
     else if (to == SCR_ALBUMWALL) albumwall_refresh();      /* cover-flow album browser */
     else if (to == SCR_TUNE)  tune_refresh();
@@ -213,8 +331,12 @@ static void transition(int from, int to, int dir)
     /* Cancel any in-flight animation on BOTH screens + reset their offset up front, so a
      * stale anim_done_hide from a prior fast transition can't fire later and hide the new
      * current screen. Covers every path below incl. show_raw and the NP/hub special case. */
+    /* the drawer, where the finger left it (a pull) or a close that is still running */
+    int drawer_y = to == SCR_QUICK && s_drawer_live && nw ? lv_obj_get_y(nw) : -SCR_H;
+    s_drawer_live = s_drawer_built = 0;
     if (nw) { lv_anim_delete(nw, NULL); root_rest(nw); }
     if (od) { lv_anim_delete(od, NULL); root_rest(od); }
+    s_drawer_from = drawer_y;
 
     /* Also normalize any OTHER root a prior interrupted transition left mid-flight (e.g. a screen
      * still scaling/fading on top): delete its anim, hide it, restore rest state. Runs BEFORE every
@@ -231,7 +353,7 @@ static void transition(int from, int to, int dir)
     /* Full-screen overlays (screensaver, quick-settings pulldown) are takeovers, not hierarchical
      * navigation - show/hide instantly. */
     if (to == SCR_SAVER || from == SCR_SAVER) { show_raw(to); return; }
-    if (to == SCR_QUICK || from == SCR_QUICK) { show_raw(to); return; }
+    if (to == SCR_QUICK || from == SCR_QUICK) { drawer_transition(from, to, nw, od); return; }
 
     /* ---- UNIFIED push/pop - ONE motion language for the whole UI ----------------------------
      * The top screen SLIDES horizontally over a STATIC screen beneath (a blit - the only smooth
@@ -444,6 +566,10 @@ void screens_init(void)
     s_roots[SCR_SEARCH] = screen_make_root(parent);
     s_roots[SCR_SAVER] = screen_make_root(parent);
     s_roots[SCR_QUICK] = screen_make_root(parent);
+    /* the drawer moves down, not sideways: its hairline is its bottom edge */
+    lv_obj_set_style_border_side(s_roots[SCR_QUICK], LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_pad_left(s_roots[SCR_QUICK], 0, 0);
+    lv_obj_set_style_pad_bottom(s_roots[SCR_QUICK], -1, 0);
     s_roots[SCR_SONGINFO] = screen_make_root(parent);
     s_roots[SCR_NPMENU] = screen_make_root(parent);
     s_roots[SCR_TUNE] = screen_make_root(parent);

@@ -6,7 +6,7 @@
     python3 mksandbox.py <root>
 
 <root> becomes the UI's "/" (preview/host_shim.c). It gets:
-  tmp/sdcard/Music/...   thirty short silent songs (FLAC and MP3) with real tags and an embedded cover (most of them),
+  tmp/sdcard/Music/...   forty-two short silent songs (FLAC and MP3) with real tags and an embedded cover (most of them),
                          generated here (ffmpeg for the audio, Pillow for the covers): no copyrighted material
   preview/songs.tsv      the same songs for preview/fake_player.c (path, title, artist, album, ms, id)
   etc/product_version/version.in, proc/mounts, proc/asound/..., sys/class/... : a V2.57 Disc with the card mounted
@@ -47,7 +47,25 @@ SONGS += [(t, a, al, 25, None, 'mp3') for t, a, al in (
     ('Rain on Tin', 'Harbour Choir', 'Field Recordings Vol. 2', ), ('Wind Chimes', 'Harbour Choir', 'Field Recordings Vol. 2'),
     ('Kettle', 'Oslo Basement Tapes', 'Kitchen Demos'), ('Zebra Crossing', 'Zed Avenue', 'Zigzag'),
     ('Anthem', 'Bright Signal', 'Antenna'), ('Quiet', 'Bright Signal', 'Quartz Hours'))]
-COVERS = 3   # the sandbox's version: a sandbox made with older covers or fewer songs is remade (songs, covers, database)
+# Japanese, Chinese, Korean and mixed Latin/Japanese tags (after the thirty above, so the numbers stay): CJK titles,
+# artists and albums in every list, a Japanese album title too long for the album header, and a Hebrew and a Hindi
+# song for the shaped scripts. DISKOS_PREVIEW_TRACK=30 is the long Japanese title.
+JA_ARTIST = '星野みなと'
+JA_LONG_ALBUM = '真夜中のラジオと忘れられた街の灯りについての長い物語（デラックス版）'
+SONGS += [(t, a, al, 30, st, f) for t, a, al, st, f in (
+    ('終電を逃した夜に君と歩いた長い長い帰り道のこと', JA_ARTIST, JA_LONG_ALBUM, 'waves', 'flac'),
+    ('青い夜の向こうへ', JA_ARTIST, JA_LONG_ALBUM, 'waves', 'flac'),
+    ('月とサイダー', JA_ARTIST, JA_LONG_ALBUM, 'waves', 'flac'),
+    ('雨上がりの交差点', JA_ARTIST, '夏の終わり', 'sunset', 'mp3'),
+    ('雨后的街道', '林晓雨', '城市的雨季', 'tiles', 'flac'),
+    ('旧时光', '林晓雨', '城市的雨季', 'tiles', 'flac'),
+    ('바다로 가는 길', '하늘빛 소년', '여름의 끝', 'bands', 'mp3'),
+    ('별이 빛나는 밤', '하늘빛 소년', '여름의 끝', 'bands', 'mp3'),
+    ('Midnight 東京 Express', 'Neko Lights ネコライツ', 'Tokyo Drift 東京ドリフト', 'sunset', 'flac'),
+    ('Love Letter ラブレター (Remix)', 'Neko Lights ネコライツ', 'Tokyo Drift 東京ドリフト', 'sunset', 'flac'),
+    ('שיר לילה', 'Noa Levi', 'Night Songs', None, 'mp3'),
+    ('नीली रात', 'Asha Varma', 'Monsoon', None, 'mp3'))]
+COVERS = 4   # the sandbox's version: a sandbox made with older covers or fewer songs is remade (songs, covers, database)
 
 
 def cover(path, style):

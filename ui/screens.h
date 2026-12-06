@@ -20,6 +20,9 @@ int  screen_dialog_open(void);                   /* screen_modal_open() minus th
 int  screen_modal_open(void);                    /* a dialog, menu or other touch-taking panel is on the top layer */
 int  screen_on_drag_control(int x, int y);       /* the point is on a slider, arc, roller or sideways scroller */
 int  screen_anim_on(void);   /* the Animations setting as the screen manager applies it */
+int  screen_drawer_drag(int dy);   /* the pull-down: Quick Settings follows the finger (0 = not taken) */
+int  screen_drawer_live(void);     /* a pull has the drawer on screen, not yet open */
+void screen_drawer_cancel(void);   /* the pull ended short: the drawer goes back up */
 void screen_set_anim(int on);
 int  screen_current(void);
 void ui_toast(const char *msg);
@@ -205,6 +208,7 @@ lv_color_t ui_current_accent(void);
 lv_obj_t *ui_title_label(lv_obj_t *root, const char *title, const lv_font_t *face);
 void ui_title_source_changed(lv_obj_t *title);
 void ui_headers_fit(lv_obj_t *root);  /* shared page-title geometry and body clearance, after theme styling */
+void ui_headers_body_height(lv_obj_t *o, int h);   /* a kit resized a body the header fit had shrunk */
 lv_obj_t *ui_header(lv_obj_t *root, const char *title);
 lv_obj_t *ui_header_cb(lv_obj_t *root, const char *title, lv_event_cb_t back_cb);  /* header with custom back */
 void home_set_accent(lv_color_t accent);
@@ -275,6 +279,9 @@ int  kbinput_active(void);   /* 1 while the modal keyboard is up (suppress gestu
 /* search */
 void search_create(lv_obj_t *root);
 void search_refresh(void);
+#ifdef DISKOS_HOST
+void search_host_query(const char *text);   /* preview: run a query as if typed */
+#endif
 void ui_clock_refresh(void);
 /* IPC decode seams (frames wired in once decoded) */
 int ui_seek_to(long ms);   /* returns 0 if the seek frame was queued, -1 if the send failed */
