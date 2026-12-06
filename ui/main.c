@@ -33,6 +33,7 @@
 #include "screens.h"
 #include "cadence.h"
 #include "dispname.h"
+#include "btsink.h"
 #include "modes.h"
 #include "receiver.h"
 #include "device_names_ui.h"
@@ -2467,6 +2468,7 @@ int ui_play_cadence_file(const char *path, const char *title, const char *artist
 }
 
 static void cadence_tick_cb(lv_timer_t *t){ (void)t; cadence_tick(); }
+static void btsink_tick_cb(lv_timer_t *t){ (void)t; btsink_tick(); }
 static int book_track_evidence(unsigned *gen){
     if(!ipc_confirmed_snapshot(gen)) return 0;
     track_state_t st; ipc_get_state(&st);
@@ -4904,6 +4906,7 @@ int main(int argc, char **argv){
     g_t_clock = lv_timer_create(clock_tick, 10000, NULL);   /* refresh wall clock every 10s */
     cadence_init(); cadence_ui_init();               /* Cadence: workers start idle (nothing until linked and on Wi-Fi) */
     lv_timer_create(cadence_tick_cb, 250, NULL);
+    lv_timer_create(btsink_tick_cb, 250, NULL);       /* Bluetooth DAC mode: idle unless the source is the receiver */
     g_t_book=lv_timer_create(book_tick, 400, NULL);   /* drive the audiobook session: confirm load, resume, checkpoint */
     clock_tick(NULL);                           /* set immediately */
     g_t_status = lv_timer_create(status_poll_cb, 3000, NULL); /* charging/battery/wifi every 3s (BT every ~12s inside); runs at screen-off */
@@ -5081,6 +5084,7 @@ int main(int argc, char **argv){
       signal(SIGALRM, SIG_IGN);
       sigprocmask(SIG_UNBLOCK, &as, NULL); }
     playback_set_remote_sink(PB_SRC_AIRPLAY, sender_sink);
+    btsink_init();   /* Bluetooth DAC mode: the phone's song and controls (btsink.c) */
     playback_set_cast_sink(cast_sink);   /* Cast transport commands: toggle, next, previous (seek and volume stay unwired) */
     static const char *const watched_files[]={".diskos_launch_status",".diskos_sd_export_intent",".diskos_sd_io_fault",".diskos_sd_io_sender"};
     file_observer_start("/tmp",watched_files,sizeof watched_files/sizeof watched_files[0]);

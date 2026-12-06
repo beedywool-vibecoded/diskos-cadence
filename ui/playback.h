@@ -24,7 +24,7 @@ typedef struct { pb_source source; pb_view v; } pb_snapshot;
  * playing = the main loop's inferred play state. Rebuilds the effective snapshot. */
 void playback_update(const track_state_t *raw, const char *title, int playing);
 void playback_set_cast(const pb_cast_state *c);   /* legacy Cast publisher; cannot replace an AirPlay owner */
-/* CAST/AIRPLAY only. Active state claims an idle facade or updates its current
+/* CAST/AIRPLAY/BTSINK only. Active state claims an idle facade or updates its current
  * owner; another active owner is refused. NULL/inactive releases only the named
  * owner, so late cleanup from another backend cannot erase the active view.
  * Returns 0 accepted/no-op, PB_E_SOURCE invalid source, PB_E_BUSY another owner.

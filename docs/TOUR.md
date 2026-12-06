@@ -313,7 +313,7 @@ Switch a radio on its row, tap the row to open it, rescan, and tap a listed devi
 | Bluetooth Codec | SBC by default; V2.57 offers AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
 | Device name | The Disc's network name (letters, digits and hyphens, up to 32 characters, starting and ending with a letter or digit) and the name Beam shows to receivers. Applies after a restart; needs a full flash of 1.2.2 or later. Reset this name returns to the stock default. |
 | Bluetooth name | The name other Bluetooth devices see (printable ASCII, up to 32 characters and nine words). Reset this name returns to SNOWSKY DISC. A pending change applies when Bluetooth is available. |
-| Audio Source | Open Local Playback, Bluetooth DAC, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. |
+| Audio Source | Open Local Playback, Bluetooth DAC, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. In Bluetooth DAC, Now Playing shows the phone's song (title, artist, album, time) from AVRCP and its play/pause, next and previous control the phone; no cover (AVRCP cover art needs OBEX, which the firmware lacks), no seeking. |
 
 ### Settings: Display
 

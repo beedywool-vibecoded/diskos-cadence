@@ -1407,6 +1407,20 @@ helpers): see the screenshots `stream-*.png`, `no-extensions*.png`, `cant-play-f
 `link-needs-updating.png`, `real-server-queue.png`. The preview's fake player does not starve on a part, so the stall
 path is proven by its logic and the Wi-Fi drop test (download resumed by `Range` after 12 s off) only.
 
+Bluetooth DAC (not Cadence, same release): `ui/btsink.c` + `btsink_proto.c` (`ui/tests/btsink_test.c`). In the
+Bluetooth DAC source the stock player is an A2DP sink and `bluetoothd --plugin=a2dp,avrcp` runs (RE_CATALOGUE
+"Bluetooth"; the V2.57 `libbluealsa_play.so` has the SBC/AAC/LDAC sink decoders). BlueZ's AVRCP controller publishes the
+phone's player as `org.bluez.MediaPlayer1`; a `dbus-monitor` child (PropertiesChanged, arg0 MediaPlayer1) and one
+`dbus-send` GetManagedObjects/GetAll read Track, Status and Position, published as the playback facade's
+`PB_SRC_BTSINK` view (Now Playing, Home, saver, Cover only's turning). Play/pause, next and previous call the phone's
+Play, Pause, Next, Previous; seek is refused (AVRCP has none), the volume stays the Disc's. Log: `btsink: on`,
+`player /org/bluez/hci0/dev_…/playerN`, `playing: "<title>" by …`, `Pause`/`Next`. Preview:
+`DISKOS_PREVIEW_BTSINK=1` with fake `usr/bin/dbus-monitor`/`dbus-send` in the sandbox
+(`bluetooth-dac-now-playing.png`). Hardware only: that V2.57's bluetoothd in sink mode creates `MediaPlayer1` for the
+phone (the avrcp plugin is loaded; the D-Bus policy must let root watch org.bluez signals), the phone's metadata
+(Android sends it over AVRCP 1.3+), Next/Previous reaching the phone, and whether the stock player also sends title
+frames in this mode (then they agree). No cover: BIP needs obexd, absent on V2.57.
+
 Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
 there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key

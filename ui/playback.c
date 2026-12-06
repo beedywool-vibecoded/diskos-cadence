@@ -36,7 +36,7 @@ void playback_update(const track_state_t *raw, const char *title, int playing){
     compose();
 }
 
-static int remote_source(pb_source source){ return source == PB_SRC_CAST || source == PB_SRC_AIRPLAY; }
+static int remote_source(pb_source source){ return source == PB_SRC_CAST || source == PB_SRC_AIRPLAY || source == PB_SRC_BTSINK; }
 int playback_set_remote(pb_source source, const pb_remote_state *c){
     if(!remote_source(source)) return PB_E_SOURCE;
     if(!c || !c->active){
@@ -108,6 +108,7 @@ int playback_seek(long ms, int (*local)(long ms)){
     return to_sink(PB_CMD_SEEK, ms < 0 ? 0 : ms);
 }
 int playback_volume(int level, int (*local)(int level)){
-    if(g_source == PB_SRC_LOCAL) return local ? local(level) : PB_E_BADCMD;
+    /* the phone in Bluetooth DAC mode plays through the Disc's own DAC: its volume is the Disc's */
+    if(g_source == PB_SRC_LOCAL || g_source == PB_SRC_BTSINK) return local ? local(level) : PB_E_BADCMD;
     return to_sink(PB_CMD_VOLUME, level);
 }
