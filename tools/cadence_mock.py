@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 diskOS contributors
-"""A small stand-in for the Cadence server's Disc API (/api/disc/v1, the server's docs/disc.md, protocol 1 rev 2), for developing and
-testing the Disc's Cadence app in the host preview before (and beside) the real server.
+"""A small stand-in for the Cadence server's linked-device API (/api/device/v1, the server's docs/linked-devices.md, protocol 1
+revision 1), for developing and testing the Disc's Cadence app in the host preview before (and beside) the real server.
 
     python3 tools/cadence_mock.py [--port 8099] [--auto-approve] [--songs 14]
 
@@ -14,14 +14,15 @@ covers are generated JPEGs (Pillow). Everything is in memory; the control endpoi
     POST /mock/revoke             revoke the Disc's token (401 device_unlinked, SSE "unlinked")
     POST /mock/settings {...}     change the sync settings (sends a "sync" event)
     POST /mock/delete  {"key"}    remove a song from the library (tombstone, drops it from the manifest)
-    GET  /mock/log                what the Disc sent: plays, states, acks, reports, covers
+    POST /mock/throttle {"n", "retryAfter"}  answer the next n device calls 429 too_many (retryAfter: seconds or an HTTP date)
+    GET  /mock/log                what the Disc sent: plays, states, acks, reports, covers, descriptions, throttled calls
 """
 import argparse, base64, hashlib, io, json, os, queue, secrets, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'ui', 'out', 'cadence-mock')
-API = '/api/disc/v1'
+API = '/api/device/v1'
 LOCK = threading.RLock()
 
 ALBUMS = [
@@ -37,8 +38,9 @@ def now_ms():
 
 
 class State:
-    def __init__(self, n_songs, auto_approve, secs):
+    def __init__(self, n_songs, auto_approve, secs, extra=0):
         self.auto_approve = auto_approve
+        self.extra = extra
         self.secs = secs
         self.seq = 0
         self.items = {}        # (kind, key) -> (seq, record dict or None for a tombstone)
@@ -51,10 +53,15 @@ class State:
         self.devices = {}      # id -> {name, settings}
         self.next_dev = 7
         self.live = {}         # device id -> list of queue.Queue
-        self.log = {'plays': [], 'states': [], 'acks': [], 'reports': [], 'covers': [], 'prepares': [], 'audio': []}
+        self.log = {'plays': [], 'states': [], 'acks': [], 'reports': [], 'covers': [], 'prepares': [], 'audio': [],
+                    'descriptions': [], 'throttled': []}
+        self.throttle = 0          # the next n device calls answer 429
+        self.retry_after = '5'
+        self.cover_hashes = set()  # covers uploaded (7.4)
         self.settings = {'mode': 'liked', 'liked': True, 'playlists': ['pl:road'], 'picks': [], 'capBytes': 0,
-                         'keepFreeBytes': 100000000, 'profile': 'sync', 'chargingOnly': False}
+                         'keepFreeBytes': 100000000, 'profile': 'sync', 'folder': 'Cadence', 'chargingOnly': False}
         self.remote = {'enabled': True, 'volumeMax': 90}
+        self.audio = {'formats': ['mp3', 'flac'], 'lossless': True, 'target': 'mp3', 'kbps': 320}
         self.discord = {'show': False}
         self.manifest_rev = 1
         self.cmd_n = 0
@@ -93,6 +100,7 @@ class State:
                                       'count': len([s for s in self.songs.values() if s['albumKey'] == akey]), 'art': art})
             self.bump('artist', 'ar:%04x' % (ai + 1), {'t': 'artist', 'key': 'ar:%04x' % (ai + 1), 'name': artist,
                                                        'count': len([s for s in self.songs.values() if s['artist'] == artist]), 'art': art})
+        self.build_extra()
         self.likes = [s for s in self.songs if self.songs[s]['liked']]
         keys = list(self.songs)
         self.playlists['pl:road'] = {'t': 'playlist', 'key': 'pl:road', 'name': 'Road trip', 'count': 0, 'updated': now_ms(),
@@ -101,6 +109,36 @@ class State:
                                       'art': 'h:%032x' % 3, 'songs': keys[::4]}
         for p in self.playlists.values():
             self.bump_list(p)
+
+    def build_extra(self):
+        """--extra N: a large library for the long lists (N songs in albums of 12, Latin and Japanese names; they share
+        one audio file, so only the first is made with ffmpeg)."""
+        if not self.extra:
+            return
+        jp = ['夜に駆ける', '群青', '怪物', 'アイドル', '風になる', '星座になれたら', '残響散歌', '紅蓮華', 'ギターと孤独と蒼い惑星', '青春コンプレックス']
+        shared = None
+        for i in range(self.extra):
+            ai, ti = i // 12, i % 12
+            artist = 'Artist %03d' % (ai // 3) if ai % 2 else 'アーティスト %03d' % (ai // 3)
+            album = ('Album %03d' % ai) if ai % 2 else ('アルバム %03d' % ai)
+            akey, rkey, art = 'al:x%05x' % ai, 'ar:x%05x' % (ai // 3), 'h:%032x' % (1 + ai % 3)
+            title = (jp[i % len(jp)] + ' %d' % i) if i % 3 == 0 else 'Song %05d' % i
+            key = 'added:x%05d' % i
+            rec = {'t': 'song', 'key': key, 'title': title, 'artist': artist, 'albumArtist': artist, 'album': album, 'albumKey': akey,
+                   'artistKey': rkey, 'track': ti + 1, 'disc': 1, 'year': 2000 + ai % 25, 'genre': 'Pop', 'dur': float(self.secs),
+                   'art': art, 'liked': i % 7 == 0, 'added': 1780000000000 + i, 'plays': i % 11}
+            if rec['liked']:
+                rec['likedAt'] = 1785000000000 + i
+            if shared is None:
+                self.make_audio(key, rec, 330)
+                shared = self.files[key]
+            self.files[key] = shared
+            rec['size'] = shared[1]
+            self.songs[key] = rec
+            self.bump('song', key, rec)
+            if ti == 11 or i == self.extra - 1:
+                self.bump('album', akey, {'t': 'album', 'key': akey, 'name': album, 'artist': artist, 'year': rec['year'], 'count': ti + 1, 'art': art})
+                self.bump('artist', rkey, {'t': 'artist', 'key': rkey, 'name': artist, 'count': 36, 'art': art})
 
     def bump_list(self, p):
         p['count'] = len(p['songs'])
@@ -180,7 +218,10 @@ class State:
 
         def clean(x):
             return ''.join('_' if c in '<>:"/\\|?*' else c for c in x).strip(' .')[:80] or '_'
-        return 'Cadence/%s/%s/%02d %s.mp3' % (clean(s['albumArtist']), clean(s['album']), s['track'], clean(s['title']))
+        return '%s/%s/%s/%02d %s.mp3' % (self.settings.get('folder') or 'Cadence', clean(s['albumArtist']), clean(s['album']), s['track'], clean(s['title']))
+
+    def folder_parts(self):
+        return len((self.settings.get('folder') or 'Cadence').split('/'))
 
     def manifest_etag(self):
         files, skips, why, total = self.wanted()
@@ -269,14 +310,24 @@ class H(BaseHTTPRequestHandler):
             if not p.startswith(API + '/'):
                 return self.err(404, 'not_found', 'Not found.')
             p = p[len(API):]
+            with LOCK:
+                if S.throttle > 0 and p not in ('/live',):
+                    S.throttle -= 1
+                    S.log['throttled'].append(p)
+                    return self.send_json(429, {'detail': 'Too many requests.', 'code': 'too_many'}, {'Retry-After': S.retry_after})
             if p == '/link/start' and m == 'POST':
                 return self.link_start()
             if p == '/link/poll' and m == 'POST':
                 return self.link_poll()
             dev = self.device()
             if dev is None:
-                return self.send_json(401, {'detail': 'This Disc is not linked.', 'code': 'device_unlinked', 'server': 'cadence'})
+                return self.send_json(401, {'detail': 'This device is not linked.', 'code': 'device_unlinked', 'server': 'cadence'})
             if p == '/hello':
+                if m == 'POST':
+                    b = self.body() or {}
+                    with LOCK:
+                        S.log['descriptions'].append(b)
+                        S.devices[dev]['description'] = b
                 return self.hello(dev)
             if p == '/token/rotate' and m == 'POST':
                 return self.send_json(200, {'token': self.issue('x')['token'], 'now': now_ms()})
@@ -304,7 +355,7 @@ class H(BaseHTTPRequestHandler):
                     b = self.body() or {}
                     with LOCK:
                         S.settings.update(b.get('sync') or {})
-                return self.send_json(200, {'sync': S.settings, 'manifestEtag': S.manifest_etag()})
+                return self.send_json(200, {'sync': S.settings, 'audio': S.audio, 'manifestEtag': S.manifest_etag()})
             if p == '/sync/picks' and m == 'POST':
                 b = self.body() or {}
                 with LOCK:
@@ -326,6 +377,12 @@ class H(BaseHTTPRequestHandler):
                     S.log['states'].append(b)
                 if not S.live.get(dev):
                     return self.err(409, 'live_closed', 'The live stream is not connected.')
+                st = (b or {}).get('state') or {}
+                q = st.get('queue') or []
+                cur = q[st.get('index') or 0] if 0 <= (st.get('index') or 0) < len(q) else {}
+                ch = cur.get('coverHash')
+                if S.discord.get('show') and ch and ch not in S.cover_hashes:
+                    return self.send_json(200, {'coverMissing': ch})   # 7.3: the presence needs that cover
                 return self.no_content()
             if p == '/ack' and m == 'POST':
                 with LOCK:
@@ -343,8 +400,11 @@ class H(BaseHTTPRequestHandler):
             if p == '/cover' and m == 'POST':
                 raw = self.body()
                 h = hashlib.sha256(raw if isinstance(raw, bytes) else b'').hexdigest()
+                if not isinstance(raw, bytes) or not raw or len(raw) > 256 * 1024:
+                    return self.err(413, 'too_big', 'The cover is too big.')
                 with LOCK:
                     S.log['covers'].append(h)
+                    S.cover_hashes.add(h)
                 return self.send_json(200, {'hash': h})
             return self.err(404, 'not_found', 'Not found.')
         except (BrokenPipeError, ConnectionResetError):
@@ -358,18 +418,19 @@ class H(BaseHTTPRequestHandler):
         uc = ''.join(secrets.choice(alpha) for _ in range(8))
         with LOCK:
             S.links[code] = {'userCode': uc, 'approved': False, 'expires': time.time() + 600, 'polls': 0,
-                             'name': b.get('name') or 'Snowsky Disc'}
+                             'name': b.get('name') or 'My device', 'description': b}
+            S.log['descriptions'].append(b)
         host = self.headers.get('Host', '127.0.0.1')
-        self.send_json(200, {'deviceCode': code, 'userCode': uc[:4] + '-' + uc[4:], 'verifyUrl': 'http://%s/link-disc?code=%s' % (host, uc),
+        self.send_json(200, {'deviceCode': code, 'userCode': uc[:4] + '-' + uc[4:], 'verifyUrl': 'http://%s/settings/devices?code=%s' % (host, uc),
                              'expiresIn': 600, 'interval': 2, 'now': now_ms()})
 
-    def issue(self, name):
-        tok = 'dk_' + secrets.token_urlsafe(32)
+    def issue(self, name, description=None):
+        tok = 'ld_' + secrets.token_urlsafe(32)
         with LOCK:
             dev = S.next_dev
             S.next_dev += 1
             S.tokens[tok] = dev
-            S.devices[dev] = {'name': name, 'settings': {}}
+            S.devices[dev] = {'name': name, 'settings': {}, 'description': description or {}}
         return {'token': tok, 'device': {'id': dev, 'name': name}, 'account': {'name': 'Beedy', 'hash': '3f9a1c0e'}, 'now': now_ms()}
 
     def link_poll(self):
@@ -384,7 +445,7 @@ class H(BaseHTTPRequestHandler):
             if not l['approved']:
                 return self.err(400, 'authorization_pending', 'Waiting for approval.')
             del S.links[b.get('deviceCode')]
-        self.send_json(200, self.issue(l['name']))
+        self.send_json(200, self.issue(l['name'], l.get('description')))
 
     def no_content(self):
         self.send_response(204)
@@ -412,7 +473,7 @@ class H(BaseHTTPRequestHandler):
             for k in l['songs']:
                 if k in files:
                     s = S.songs[k]
-                    out += '#EXTINF:%d,%s - %s\n../%s\n' % (s['dur'], s['artist'], s['title'], S.path_for(k)[8:])
+                    out += '#EXTINF:%d,%s - %s\n../%s\n' % (s['dur'], s['artist'], s['title'], S.path_for(k).split('/', S.folder_parts())[-1])
         body = out.encode()
         self.send_response(200)
         self.send_header('Content-Type', 'audio/x-mpegurl; charset=utf-8')
@@ -424,10 +485,11 @@ class H(BaseHTTPRequestHandler):
     def hello(self, dev):
         with LOCK:
             d = S.devices[dev]
+            icon = (d.get('description') or {}).get('icon') or 'devices_other'
             self.send_json(200, {
                 'api': 1, 'minClient': 1, 'now': now_ms(), 'server': {'name': 'Cadence', 'revision': 'mock'},
-                'device': {'id': dev, 'name': d['name']}, 'account': {'name': 'Beedy', 'hash': '3f9a1c0e'},
-                'settings': {'sync': S.settings, 'remote': S.remote, 'discord': S.discord},
+                'device': {'id': dev, 'name': d['name'], 'icon': icon}, 'account': {'name': 'Beedy', 'hash': '3f9a1c0e'},
+                'settings': {'sync': S.settings, 'audio': S.audio, 'remote': S.remote, 'discord': S.discord},
                 'libraryCursor': 'v1.%d' % S.seq, 'manifestEtag': S.manifest_etag(), 'rotate': False,
                 'discordLinked': True, 'limits': {'playsBatch': 100, 'pageMax': 500}})
 
@@ -525,7 +587,8 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             files, skips, why, total = S.wanted()
-            lines = [{'t': 'head', 'etag': et, 'mode': S.settings.get('mode', 'liked'), 'profile': 'sync', 'count': len(files), 'bytes': total,
+            lines = [{'t': 'head', 'etag': et, 'mode': S.settings.get('mode', 'liked'), 'profile': 'sync',
+                      'folder': S.settings.get('folder') or 'Cadence', 'count': len(files), 'bytes': total,
                       'capBytes': S.settings.get('capBytes') or 0, 'skipped': len(skips), 'now': now_ms()}]
             covers = {}
             for k in files:
@@ -542,7 +605,7 @@ class H(BaseHTTPRequestHandler):
             for pk in kept:
                 pl = {'name': 'Liked songs', 'songs': S.likes} if pk == 'liked' else S.playlists.get(pk)
                 if pl:
-                    lines.append({'t': 'playlist', 'key': pk, 'name': pl['name'], 'path': 'Cadence/Playlists/%s.m3u8' % pl['name'],
+                    lines.append({'t': 'playlist', 'key': pk, 'name': pl['name'], 'path': '%s/Playlists/%s.m3u8' % (S.settings.get('folder') or 'Cadence', pl['name']),
                                   'rev': 'p-x', 'count': len([k for k in pl['songs'] if k in files])})
             for k in skips:
                 lines.append({'t': 'skip', 'key': k, 'reason': 'cap'})
@@ -561,7 +624,7 @@ class H(BaseHTTPRequestHandler):
         ping = float(os.environ.get('MOCK_PING', '25'))
         try:
             self.wfile.write(b'retry: 1000\n\n')
-            self.wfile.write(('event: hello\ndata: %s\n\n' % json.dumps({'now': now_ms(), 'tab': 'disc-%d' % dev, 'devices': [], 'together': None})).encode())
+            self.wfile.write(('event: hello\ndata: %s\n\n' % json.dumps({'now': now_ms(), 'tab': 'device-%d' % dev, 'devices': []})).encode())
             self.wfile.flush()
             while True:
                 try:
@@ -613,6 +676,15 @@ class H(BaseHTTPRequestHandler):
                 for dev in list(S.live):
                     S.push(dev, 'sync', {'manifestEtag': S.manifest_etag()})
             return self.send_json(200, {'sync': S.settings})
+        if p == '/mock/throttle':
+            with LOCK:
+                S.throttle = int((b or {}).get('n', 1))
+                S.retry_after = str((b or {}).get('retryAfter', 5))
+            return self.send_json(200, {'ok': True})
+        if p == '/mock/discord':
+            with LOCK:
+                S.discord.update(b or {})
+            return self.send_json(200, {'discord': S.discord})
         if p == '/mock/delete':
             with LOCK:
                 key = (b or {}).get('key')
@@ -637,8 +709,9 @@ def main():
     ap.add_argument('--auto-approve', action='store_true')
     ap.add_argument('--songs', type=int, default=14)
     ap.add_argument('--secs', type=int, default=20, help='length of each song')
+    ap.add_argument('--extra', type=int, default=0, help='a large library: this many more songs, for the long lists')
     a = ap.parse_args()
-    S = State(a.songs, a.auto_approve, a.secs)
+    S = State(a.songs, a.auto_approve, a.secs, a.extra)
     srv = ThreadingHTTPServer(('127.0.0.1', a.port), H)
     srv.daemon_threads = True
     print('cadence mock on http://127.0.0.1:%d (%d songs)' % (a.port, len(S.songs)), flush=True)
