@@ -1,0 +1,98 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 diskOS contributors */
+/* Cadence on the Disc: link, browse, stream, sync, remote control, play history and Discord presence through the
+ * owner's Cadence server (docs/CADENCE.md, the server's docs/disc.md).
+ *
+ * Threads (all network and card work is off the LVGL thread, at the lowest CPU and disk priority):
+ *   net   REST: link, hello, library deltas, plays, state, acks, settings
+ *   live  the Server-Sent Events stream (remote commands), reconnecting with backoff
+ *   dl    stream downloads into the card's stream cache (one at a time: the current song, then the next)
+ *   sync  the offline sync pass into /tmp/sdcard/Cadence
+ * The UI thread runs cadence_tick(): it drains the mailboxes, owns the Cadence play queue (cadence_play.c), the play
+ * tracker and every player command. Workers only publish into mutex-guarded mailboxes and call ui_notify(). */
+#ifndef DISKOS_CADENCE_H
+#define DISKOS_CADENCE_H
+#include "cadence_proto.h"
+#include <stdint.h>
+
+#ifndef CADENCE_DATA_DIR
+#define CADENCE_DATA_DIR  "/usr/data/cadence"
+#endif
+#ifndef CADENCE_SD_ROOT
+#define CADENCE_SD_ROOT   "/tmp/sdcard"
+#endif
+#define CADENCE_MUSIC_DIR CADENCE_SD_ROOT "/Cadence"
+#define CADENCE_INDEX     CADENCE_MUSIC_DIR "/.cadence/index.tsv"
+#define CADENCE_CACHE_DIR CADENCE_SD_ROOT "/.diskos/cadence"
+#define CADENCE_STREAM_DIR CADENCE_CACHE_DIR "/stream"
+#define CADENCE_INCOMING_DIR CADENCE_CACHE_DIR "/incoming"
+
+enum { CAD_LINK_NONE = 0, CAD_LINK_CHECKING, CAD_LINK_CODE, CAD_LINK_DONE, CAD_LINK_FAILED };
+enum { CAD_SYNC_IDLE = 0, CAD_SYNC_RUNNING, CAD_SYNC_DONE, CAD_SYNC_PARTIAL, CAD_SYNC_FAILED };
+typedef struct {
+    int linked, link_phase, online, live, wifi, card;
+    char server[200], device_name[96], account_name[96];
+    char user_code[24], verify_url[300], link_error[160];
+    int library_songs, library_busy;
+    int64_t library_updated;          /* Unix ms of the last delta */
+    /* sync */
+    int sync_state, sync_done, sync_total, sync_failed, sync_have;
+    int64_t sync_bytes_done, sync_bytes_total, sync_last;
+    char sync_note[160];
+    int sync_mode, sync_playlists, sync_picks, sync_charging_only, sync_other_account;
+    int64_t sync_cap;
+    /* settings */
+    int discord_show, discord_linked, remote_on, remote_volume_max, report_local, allow_http;
+    int plays_queued, plays_other;
+    /* streaming */
+    char stream_key[CAD_KEY_MAX]; int stream_pct;
+} cadence_status;
+
+void cadence_init(void);             /* main.c startup, UI thread */
+void cadence_tick(void);             /* UI thread, about every 250 ms */
+void cadence_status_get(cadence_status *s);
+int  cadence_linked(void);
+
+/* linking (UI thread) */
+void cadence_link_begin(const char *server);              /* "Get a code" (disc.md 3: the code is typed in Cadence) */
+void cadence_link_cancel(void);
+void cadence_unlink(void);
+/* settings (UI thread). Show on Discord, remote control and its volume limit are per-Disc settings changed in Cadence
+ * (Settings > Discs): disc.md gives the Disc no call to change them, so the Disc shows them read-only. */
+void cadence_set_report_local(int on);
+enum { CAD_MODE_LIKED = 0, CAD_MODE_EVERYTHING, CAD_MODE_PICKED, CAD_MODE_OFF };
+void cadence_set_sync_mode(int mode, int64_t cap_bytes);
+void cadence_pick(const char *key, int add);              /* "Download to Disc" for a song, album (al:) or artist (ar:) */
+int  cadence_picked(const char *key);                     /* 1 = in sync.picks (as Cadence said last) */
+void cadence_set_allow_http(int on);                      /* "Allow unencrypted (LAN only)" */
+void cadence_sync_adopt(void);                            /* "Use this card" on a card from another account */
+void cadence_plays_other(int send);                       /* the old account's queued plays: 1 send here, 0 delete */
+void cadence_live_want(int screen_open, int playing, int screen_on);   /* UI tick: when the live stream stays open */
+void cadence_sync_now(void);
+void cadence_refresh(void);           /* hello + library delta now (a Cadence screen opened) */
+
+/* ---- for cadence_play.c (UI thread) and the workers ---- */
+/* the card path of a synced song, "" when not on the card (index.tsv, in memory) */
+int  cadence_synced_path(const char *key, char *out, size_t cap);
+int  cadence_key_for_path(const char *path, char *key, size_t cap);   /* synced or stream cache file -> key */
+/* stream downloads: want = the song to fetch now (priority) and the next one */
+void cadence_stream_want(const char *now_key, const char *next_key);
+int  cadence_stream_ready(const char *key, char *path, size_t cap);   /* 1 = whole file on the card */
+int  cadence_stream_failed(const char *key, char *code, size_t cap);  /* 1 = the last try failed */
+void cadence_prepare(const char *const *keys, int n);    /* POST songs/prepare (warm the server) */
+void cadence_post_state(const char *json);                /* the next state report (latest wins) */
+void cadence_post_ack(const char *id, int ok, const char *code);
+void cadence_play_closed(const cad_play *p);              /* a finished play: into the offline queue */
+int  cadence_live_up(void);
+int  cadence_remote_volume_max(void);
+int  cadence_remote_on(void);
+int  cadence_report_local(void);
+const char *cadence_device_tab(void);                     /* "disc-<id>" */
+const char *cadence_device_name(void);
+int  cadence_clock(int64_t *server_minus_mono);           /* 1 = a measured offset this boot */
+const char *cadence_boot_id(void);
+void cadence_toast(const char *msg);                      /* any thread: shown by the next tick */
+/* from cadence_play.c */
+void cadence_play_tick(void);
+int  cadence_command_take(char *json, size_t cap);        /* the next live command for the UI thread, 1 = got one */
+#endif
