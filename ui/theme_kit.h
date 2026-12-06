@@ -192,6 +192,10 @@ typedef struct theme_kit {
                                                * returns it (NULL = Default's cover, Play All / Shuffle and Playlist rows) */
     int  title_one_line;                      /* 1 = a page title too long for its line scrolls on it (ui_headers_fit)
                                                * instead of wrapping onto a lower, second line */
+    lv_obj_t *(*loader)(lv_obj_t *parent, int small, int contained);   /* the theme's loading indicator
+                                               * (ui_loader); NULL = the screen keeps its own spinner */
+    int  header_snap;                         /* 1 = every page's list starts the same gap under the header line:
+                                               * ui_headers_fit also moves a list that starts lower up to it */
 } theme_kit_t;
 
 const theme_kit_t *theme_kit(void);          /* the active theme's kit, entries already resolved (never NULL) */

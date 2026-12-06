@@ -26,7 +26,8 @@
 #include "ui_dialog.h"
 #include "m3_color.h"
 #include "i18n.h"
-#include "lvgl/src/display/lv_display_private.h"   /* the redraw readout counts the invalid areas */
+#include "lvgl/src/display/lv_display_private.h"
+#include "m3_loader.h"   /* the redraw readout counts the invalid areas */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -291,6 +292,9 @@ static int link_gap(lv_obj_t *o, int dir){
     }
     return best;
 }
+/* The row's whole shape (fill, state layer, key-focus ring) is drawn here with the row's own corners (6 px inside a
+ * group, 20 px at its ends): LVGL's border and outline would use one radius for all four. A selected row is its
+ * secondary-container fill; the accent ring a screen adds (Audio Source's current source) is not drawn. */
 static void row_fill(lv_obj_t *o, lv_layer_t *layer, lv_color_t c){
     lv_area_t a; lv_obj_get_coords(o, &a);
     int up = link_gap(o, -1), dn = link_gap(o, 1);
@@ -299,12 +303,16 @@ static void row_fill(lv_obj_t *o, lv_layer_t *layer, lv_color_t c){
     int rt = up >= 0 ? LINK_INNER : LINK_OUTER, rb = dn >= 0 ? LINK_INNER : LINK_OUTER;
     lv_draw_rect_dsc_t d; lv_draw_rect_dsc_init(&d);
     d.bg_color = c; d.bg_opa = LV_OPA_COVER;
+    if(lv_obj_get_state(o) & LV_STATE_FOCUS_KEY){   /* key navigation: the primary ring just outside the shape */
+        d.outline_width = 2; d.outline_pad = 2; d.outline_color = C(S()->primary); d.outline_opa = LV_OPA_COVER;
+    }
     lv_area_t keep = layer->_clip_area, half;
     int mid = (a.y1 + a.y2) / 2;
     for(int k = 0; k < 2; k++){
         half = keep;
         if(k == 0){ if(half.y2 > mid) half.y2 = mid; d.radius = rt; }
         else { if(half.y1 < mid + 1) half.y1 = mid + 1; d.radius = rb; }
+        if(d.outline_width){ if(k == 0) half.y1 = keep.y1; else half.y2 = keep.y2; }   /* the ring reaches past the row */
         if(half.y1 > half.y2) continue;
         layer->_clip_area = half;
         lv_draw_rect(layer, &d, &a);
@@ -339,6 +347,15 @@ static void linked_row(lv_obj_t *o){
     lv_obj_set_style_border_width(o, 0, LV_STATE_PRESSED);
     lv_obj_set_style_shadow_width(o, 0, 0);
     lv_obj_set_style_outline_width(o, 0, 0);
+    /* row_draw draws the focus outline itself with the row's corners; LVGL's border and outline stay invisible (a
+     * screen may set a ring's width and colour later, as Audio Source does after a switch, never its opacity) */
+    lv_obj_set_style_border_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_opa(o, LV_OPA_TRANSP, LV_STATE_PRESSED);
+    lv_obj_set_style_border_side(o, LV_BORDER_SIDE_NONE, 0);         /* nor does it move the row's text inwards */
+    lv_obj_set_style_border_side(o, LV_BORDER_SIDE_NONE, LV_STATE_PRESSED);
+    lv_obj_set_style_outline_opa(o, LV_OPA_TRANSP, LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_opa(o, LV_OPA_TRANSP, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_opa(o, LV_OPA_TRANSP, LV_STATE_FOCUS_KEY | LV_STATE_PRESSED);
     lv_obj_set_style_radius(o, LINK_INNER, 0);
     if(again){ lv_obj_invalidate(o); return; }
     lv_obj_add_event_cb(o, row_draw, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
@@ -709,6 +726,35 @@ static lv_obj_t *m3e_header(lv_obj_t *root, const char *title, lv_event_cb_t bac
         kit_keep(back); kit_keep(ic);
     }
     return t;
+}
+
+/* every page's header on one centre line (the kit's toolbars): ui_headers_fit leaves a one-line title's box at y 32,
+ * whose capitals then sat 3 to 4 px under Back's arrow (centred in its 40 px target at y 24). The title moves by its own
+ * face's cap height so the two centres meet; the box (and so the gap to the first row) stays where it was. Titles set
+ * lower (two lines) and dialog headings are left alone. */
+#define HDR_LINE_Y2 (2 * 24 + 40 - 1)      /* twice Back's centre: rows 24..63 */
+static void m3e_title_placed(lv_obj_t *t){
+    if(lv_obj_get_user_data(t) != (void *)&theme_title_tag) return;
+    int ty = lv_obj_get_style_translate_y(t, 0);
+    int y = lv_obj_get_y(t) - ty;
+    const lv_font_t *f = lv_obj_get_style_text_font(t, 0);
+    lv_font_glyph_dsc_t g;
+    int lh = f ? lv_font_get_line_height(f) : 0;
+    int want = 0;
+    if(y == 32 && f && lv_obj_get_height(t) <= lh + 12 && lv_font_get_glyph_dsc(f, &g, 'H', 0) && g.box_h > 0){
+        int top = y + lv_obj_get_style_pad_top(t, 0) + (lh - f->base_line) - g.ofs_y - g.box_h;   /* the capitals' first row */
+        int cap2 = 2 * top + g.box_h - 1;                                                        /* twice their centre */
+        want = (HDR_LINE_Y2 - cap2) / 2;
+    }
+    if(want != ty){ lv_obj_set_style_translate_y(t, want, 0); lv_obj_update_layout(t); }
+}
+
+/* the kit's shape loader (m3_loader.c) in this scheme's colours; the styling pass leaves it as made */
+static lv_obj_t *m3e_loader(lv_obj_t *parent, int small, int contained){
+    const m3_scheme_t *s = S();
+    lv_obj_t *o = m3_loader_create(parent, small, contained, C(contained ? s->on_pc : s->primary), C(s->pc));
+    if(o) kit_isolate(o);
+    return o;
 }
 
 /* ================================================================ fades */
@@ -1882,6 +1928,7 @@ const theme_kit_t theme_kit_m3e = {
     .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile,
     .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast,
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
-    .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1,
+    .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1, .header_snap = 1,
+    .title_placed = m3e_title_placed, .loader = m3e_loader,
     .np_progress = m3e_np_progress, .pass_end = m3e_pass_end,
 };

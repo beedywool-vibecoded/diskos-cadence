@@ -38,11 +38,12 @@ title, `9` the song without a cover).
 
 Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>` and `DISKOS_PREVIEW_SHOT_MS`
 (write the screen after that many ms, default 3500, then exit), `DISKOS_PREVIEW_INPUT="2600 tap 180 300; 3000 drag
-300 180 60 180"` (scripted touches), `DISKOS_PREVIEW_ZOOM` (window scale, default 2), `DISKOS_PREVIEW_TRACK`,
+300 180 60 180; 4000 hold 180 330 800"` (scripted touches; hold = press for that many ms), `DISKOS_PREVIEW_ZOOM` (window scale, default 2), `DISKOS_PREVIEW_TRACK`,
 `DISKOS_PREVIEW_POS_MS`, `DISKOS_PREVIEW_PAUSED=1` (the fake player's start state), `DISKOS_PREVIEW_QUIET=1`.
 The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
+`DISKOS_PREVIEW_HEADERS=1` logs where the page header sits (`[hdr]` Back and title boxes, the first row under them) with the screenshot;
 `DISKOS_PREVIEW_FRAMELOG=1` logs every redraw (`[frame] t=<ms> render=<ms> px=<pixels flushed>`) to that log;
-`mq_ui-preview search:<text>` opens Search with that query's results. Japanese, Chinese and Korean beyond the
+`mq_ui-preview search:<text>` opens Search with that query's results; `mq_ui-preview beam:1` the Beam picker searching (`DISKOS_PREVIEW_BEAM_PHASE=1`: connecting to "Living Room"). Japanese, Chinese and Korean beyond the
 built-in subset come from the Disc's stock `SourceHanSans-Regular.ttc` (four faces SC, TC, JP, KR, TrueType outlines;
 the UI's FreeType has no CFF): to see them, put such a file at
 `ui/out/preview/root/usr/project/config/fonts/SourceHanSans-Regular.ttc` (the `material-cjk-*` shots used Noto Sans

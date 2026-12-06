@@ -4337,7 +4337,13 @@ static void cast_return_tick(const track_state_t *st){
         ipc_send_probe("02020008"); g_cast_return.probe_at = lv_tick_get() + 250;
     }
 }
-int ui_cast_phase(void){ if(g_sender_pending || aps_sender_active(&g_sender)) return g_sender.phase == APSS_RUNNING && ho_get(&g_ho) == HO_CASTING ? 2 : 1; return g_pickreq.pend ? 1 : ho_get(&g_ho) == HO_LOCAL ? 0 : ho_get(&g_ho) == HO_CASTING ? 2 : 1; }
+int ui_cast_phase(void){
+#ifdef DISKOS_HOST
+    if(getenv("DISKOS_PREVIEW_BEAM_PHASE")) return atoi(getenv("DISKOS_PREVIEW_BEAM_PHASE"));   /* preview: a Beam scene */
+#endif
+    if(g_sender_pending || aps_sender_active(&g_sender)) return g_sender.phase == APSS_RUNNING && ho_get(&g_ho) == HO_CASTING ? 2 : 1;
+    return g_pickreq.pend ? 1 : ho_get(&g_ho) == HO_LOCAL ? 0 : ho_get(&g_ho) == HO_CASTING ? 2 : 1;
+}
 static void ho_tick(const track_state_t *st, int playing);
 /* 16b: theme reload re-execs the UI, which drops the session without a media STOP. Ask the normal user-stop path to end it and pump the machine
  * (the same ho_tick the main loop runs) until it is LOCAL, for at most CAST_RELOAD_MS (the machine's own STOP wait is HO_STOP_MS = 4 s); then exec regardless. */
@@ -4960,6 +4966,7 @@ int main(int argc, char **argv){
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
 #ifdef DISKOS_HOST
     if(argc>1 && !strncmp(argv[1],"search:",7)) search_host_query(argv[1] + 7);   /* preview: Search with results */
+    if(argc>1 && !strncmp(argv[1],"beam:",5)){ void cast_ui_preview(int st, const char *name); cast_ui_preview(atoi(argv[1] + 5), "Living Room"); }   /* preview: the Beam picker in a fixed state (1 searching) */
 #endif
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 

@@ -210,6 +210,10 @@ void ui_title_source_changed(lv_obj_t *title);
 void ui_headers_fit(lv_obj_t *root);  /* shared page-title geometry and body clearance, after theme styling */
 void ui_headers_body_height(lv_obj_t *o, int h);   /* a kit resized a body the header fit had shrunk */
 lv_obj_t *ui_header(lv_obj_t *root, const char *title);
+/* The theme's loading indicator (Material: the kit's shape loader, 48 px, small 20 px; contained = on a tonal circle),
+ * or NULL when the theme has none: the caller then shows its own spinner. Stops with the screen off; still with
+ * Animations off. */
+lv_obj_t *ui_loader(lv_obj_t *parent, int small, int contained);
 lv_obj_t *ui_header_cb(lv_obj_t *root, const char *title, lv_event_cb_t back_cb);  /* header with custom back */
 void home_set_accent(lv_color_t accent);
 void saver_set_accent(lv_color_t accent);

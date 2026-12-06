@@ -184,6 +184,7 @@ static void render(int ph){
         char n[200];
         if(ph == 2){ if(cast_ui_status(n, sizeof n)) lbl(n, 1, 0); }   /* the live session's own name and state: also right after a reopen or a reload */
         else{
+            ui_loader(s_body, 0, 0);                                     /* connecting: the theme's loader, if it has one */
             lbl(tr("Beaming to"), 1, 0);
             if(*ui_cast_device()){ snprintf(n, sizeof n, "%s...", ui_cast_device()); lbl(n, 1, 0); }
             lbl(tr("Music keeps playing on the Disc until it is ready."), 0, 1);
@@ -210,6 +211,9 @@ static void render(int ph){
             lv_obj_set_style_text_font(g, TF(UI_12), 0); lv_obj_set_style_text_color(g, TC(TEXT_MUTED), 0);
         }
         btn(l, "Search again", again_cb, 0, 150, 1);
+    } else if(P.st == PK_SEARCH && ui_loader(s_body, 0, 0)){   /* the theme's loader (Material: the kit's shapes) */
+        lbl(tr("Searching..."), 1, 0); lbl(tr("Looking for speakers and TVs on your Wi-Fi"), 0, 1);
+        btn(s_body, "Search again", again_cb, 0, 150, 0);
     } else if(P.st == PK_SEARCH){
         lv_obj_t *a = P.run ? (s_search = lv_spinner_create(s_body)) : lv_arc_create(s_body);
         lv_obj_set_size(a, 44, 44);
@@ -233,8 +237,14 @@ static void pin_done(uint32_t attempt, const char *pin){
     if(!ui_airplay_pin_wanted() || attempt != ui_airplay_attempt()) return;
     if(!pin || ui_airplay_pin_submit(attempt, pin) < 0) ui_cast_end_request();
 }
+#ifdef DISKOS_HOST
+static int s_preview_scene;   /* cast_ui_preview: the fixed scene stays (the preview has no Wi-Fi to search on) */
+#endif
 static void tick_cb(lv_timer_t *t){
     (void)t;
+#ifdef DISKOS_HOST
+    if(s_preview_scene) return;
+#endif
     if(!ui_screen_backlight_on()){
         if(!s_keys_ok || *ui_beam_error() || ui_airplay_error()){
             if(s_search){ lv_anim_delete(s_search, NULL); s_search = NULL; }
@@ -290,6 +300,7 @@ void cast_ui_return_preview(int single){
 void cast_ui_preview(int st, const char *name){   /* host render scenes only: a fixed state, no discovery */
     static const char *N[] = { "Bedroom TV", "Kitchen speaker", "Living Room Nest Audio Max", "Study speaker" };
     screen_show(SCR_CASTPICK); pk_stop(); P.st = st; P.gen++; s_keys_ok = 1; P.d.n = st == PK_LIST ? 4 : 0; ui_cast_set_device(name);
+    s_preview_scene = 1;
     for(size_t i = 0; i < P.d.n; i++) snprintf(P.d.r[i].name, sizeof P.d.r[i].name, "%s", N[i]);
     render(ui_cast_phase());
 }
