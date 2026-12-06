@@ -797,8 +797,9 @@ static void m3e_home(const home_parts_t *p){
 #define NP_TITLE_Y  172                 /* the title's top: its middle a little below the screen's */
 #define NP_ARTIST_Y 201
 #define NP_TIMES_Y  314
-#define NP_CHIP     40                  /* the top chips, on an arc of this radius, 12 and 36 degrees off the top */
-#define NP_CHIP_R   124
+#define NP_CHIP     40                  /* the top chips (48 px targets), evenly on an arc concentric with the glass: */
+#define NP_CHIP_R   126                 /* its radius (a target's outer edge 150 px out, inside the ring's 158) */
+#define NP_CHIP_STEP 25.0               /* and the angle between neighbours (55 px apart), the row centred on the top */
 #define NP_RING_D   340                 /* the seek ring (ui.c's seek band follows its size) */
 /* the baked scrim: none above SCRIM_Y0, rising to SCRIM_MAX at SCRIM_Y1 (smoothstep), SCRIM_END at the bottom */
 #define SCRIM_Y0    96
@@ -810,6 +811,7 @@ static void m3e_home(const home_parts_t *p){
 #define BAND_A      120                 /* 47 % */
 static lv_obj_t *g_np_root, *g_np_pp, *g_np_ppbg, *g_np_prev, *g_np_next, *g_np_ring, *g_np_bd, *g_np_co_btn;
 static lv_obj_t *g_np_chips[4];         /* mode, fav, sleep, beam (ui.c's) */
+static unsigned g_np_chip_mask = ~0u;    /* which of mode, fav, sleep, beam, Cover only were shown at the last layout */
 static int g_np_playing = -1;
 
 static void pp_state_cb(lv_event_t *e){   /* the play key's shape follows the label's press (squish + lighten) */
@@ -934,9 +936,11 @@ static void bd_render(void){
     fprintf(stderr, "m3e np: backdrop built in %.1f ms (%s %dx%d)\n", g_bd_ms, src ? "cover" : "no cover",
             src ? (int)src->header.w : 0, src ? (int)src->header.h : 0);
 }
+static void chips_layout(void);
 static void bd_tick(lv_timer_t *t){
     (void)t;
     if(!g_np_bd || !np_visible()) return;
+    chips_layout();
     if(!sharp_cover_get()) sharp_cover_request();          /* coalesced: one request per picture */
     const lv_image_dsc_t *src = np_picture();
     const m3_scheme_t *s = S();
@@ -1061,18 +1065,31 @@ static void np_paint(void){
     }
     if(s->surface != g_bd_surface || s->pc != g_bd_pc) g_bd_dirty = 1;
 }
-/* the four chips on an arc at the top; deg = degrees off the top, clockwise */
-static void chip_place(lv_obj_t *o, int deg){
+/* a chip at its place on the arc at the top; deg = degrees off the top, clockwise */
+static void chip_at(lv_obj_t *o, double deg){
     double a = deg * 3.14159265358979 / 180.0;
     int cx = NP_W / 2 + (int)lround(NP_CHIP_R * sin(a)), cy = NP_W / 2 - (int)lround(NP_CHIP_R * cos(a));
+    lv_obj_set_pos(o, cx - NP_CHIP / 2, cy - NP_CHIP / 2);
+}
+static void chip_place(lv_obj_t *o){
     lv_obj_set_size(o, NP_CHIP, NP_CHIP);
     lv_obj_set_align(o, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_pos(o, cx - NP_CHIP / 2, cy - NP_CHIP / 2);
     lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_ext_click_area(o, 4);                                        /* a 48 px target */
     lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     squish(o);
     kit_keep(o);
+}
+/* the chips shown now, left to right (play order, favourite or the book's sleep timer, Beam, Cover only), spread
+ * evenly and symmetrically about the top: four normally, three for a book (no play order). Again whenever one is
+ * hidden or shown (bd_tick looks). */
+static void chips_layout(void){
+    lv_obj_t *o[5] = { g_np_chips[0], g_np_chips[1], g_np_chips[2], g_np_chips[3], g_np_co_btn };
+    unsigned mask = 0; int n = 0;
+    for(int i = 0; i < 5; i++) if(o[i] && !lv_obj_has_flag(o[i], LV_OBJ_FLAG_HIDDEN)){ mask |= 1u << i; n++; }
+    if(mask == g_np_chip_mask) return;
+    g_np_chip_mask = mask;
+    for(int i = 0, k = 0; i < 5; i++) if(mask & (1u << i)) chip_at(o[i], (k++ - (n - 1) / 2.0) * NP_CHIP_STEP);
 }
 static void chip_icon(lv_obj_t *ic){
     if(!ic) return;
@@ -1080,6 +1097,24 @@ static void chip_icon(lv_obj_t *ic){
     lv_obj_center(ic);
     ui_glyph_center_ink(ic);
     kit_keep(ic);
+}
+/* the play-order chip: diskOS's five work modes as Material Symbols (ui.c mode_refresh, after its own glyphs).
+ * In order: playlist_play, muted (the resting state); the other four in primary: shuffle, repeat_one, repeat, and
+ * counter_1 for Single (one song, then stop). The glyphs are in the outlined icon faces at their own code points. */
+static void m3e_np_mode(lv_obj_t *icon, lv_obj_t *one, int wm){
+    static const char *const G[5] = {
+        "\xEE\x81\x9F",          /* U+E05F playlist_play: Sequential */
+        "\xEE\x81\x83",          /* U+E043 shuffle */
+        "\xEE\x81\x81",          /* U+E041 repeat_one */
+        "\xEE\x81\x80",          /* U+E040 repeat: Repeat All */
+        "\xEF\x9E\x84",          /* U+F784 counter_1: Single */
+    };
+    if(!icon || wm < 0 || wm > 4) return;
+    const m3_scheme_t *s = S();
+    if(strcmp(lv_label_get_text(icon), G[wm])) lv_label_set_text(icon, G[wm]);
+    lv_obj_set_style_text_color(icon, C(wm ? s->primary : s->on_sv), 0);
+    if(one) lv_obj_add_flag(one, LV_OBJ_FLAG_HIDDEN);
+    if(lv_obj_get_parent(icon) && lv_obj_get_style_text_font(icon, 0) == &diskos_m3e_icon_20) ui_glyph_center_ink(icon);
 }
 static void co_btn_cb(lv_event_t *e);
 static void m3e_np(const np_parts_t *p){
@@ -1131,21 +1166,23 @@ static void m3e_np(const np_parts_t *p){
     track(&g_np_ring, ring);
     /* the chips: play order, favourite (or the book's sleep timer, in the same place), Beam, Cover only */
     lv_obj_t *chips[4] = { p->mode, p->fav, p->sleep, p->beam };
-    const int deg[4] = { -36, -12, -12, 12 };
-    for(int i = 0; i < 4; i++) if(chips[i]){ chip_place(chips[i], deg[i]); track(&g_np_chips[i], chips[i]); }
+    for(int i = 0; i < 4; i++) if(chips[i]){ chip_place(chips[i]); track(&g_np_chips[i], chips[i]); }
     lv_obj_t *icons[3] = { p->mode_icon, p->fav_icon, p->sleep_icon };
     for(int i = 0; i < 3; i++) chip_icon(icons[i]);
     if(lv_obj_get_child_count(p->beam) > 0) chip_icon(lv_obj_get_child(p->beam, 0));
-    if(p->mode_one){ lv_obj_set_style_text_font(p->mode_one, &diskos_m3e_ui_12, 0); lv_obj_align(p->mode_one, LV_ALIGN_CENTER, 0, 0); kit_keep(p->mode_one); }
+    if(p->mode_one){ lv_obj_add_flag(p->mode_one, LV_OBJ_FLAG_HIDDEN); kit_keep(p->mode_one); }   /* repeat_one has its own 1 */
+    m3e_np_mode(p->mode_icon, p->mode_one, cfg_get_int("work_mode", 0));
     lv_obj_t *co = lv_button_create(p->root);
     lv_obj_remove_style_all(co);
-    chip_place(co, 36);
+    chip_place(co);
     lv_obj_t *cg = lv_label_create(co);
     lv_label_set_text(cg, "\xEE\x80\x99");                             /* U+E019 album: the cover alone, turning */
     chip_icon(cg);
     lv_obj_clear_flag(cg, LV_OBJ_FLAG_CLICKABLE);
     ui_on(co, co_btn_cb, LV_EVENT_CLICKED, NULL, "np.cover_only", UI_DECORATIVE);
     track(&g_np_co_btn, co);
+    g_np_chip_mask = ~0u;
+    chips_layout();
     /* text: the title, then the artist; the album line only while beaming (ui.c), in the artist's place */
     lv_obj_set_style_text_font(p->title, &diskos_m3e_title_22, 0);
     lv_obj_set_width(p->title, 256);
@@ -1549,4 +1586,5 @@ const theme_kit_t theme_kit_m3e = {
     .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile,
     .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast,
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
+    .np_mode = m3e_np_mode,
 };

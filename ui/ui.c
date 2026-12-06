@@ -1190,6 +1190,7 @@ static void mode_refresh(int wm)
     lv_obj_set_style_text_color(mode_icon, wm ? accent : TC(TEXT_MUTED), LV_PART_MAIN);
     if(wm == 2 || wm == 4) lv_obj_remove_flag(mode_one, LV_OBJ_FLAG_HIDDEN);
     else                   lv_obj_add_flag(mode_one, LV_OBJ_FLAG_HIDDEN);
+    if(theme_kit()->np_mode) theme_kit()->np_mode(mode_icon, mode_one, wm);
 }
 
 static void mode_click_cb(lv_event_t *e)

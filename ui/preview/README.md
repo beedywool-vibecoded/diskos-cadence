@@ -19,8 +19,8 @@ The theme is the `theme_preset` key: 0 is the default (halo), 8 is Material (the
 `theme_kit_m3e.c`); add `theme_variant=1` for the light palette. Separate several keys with `;`
 (`DISKOS_PREVIEW_CONF="theme_preset=8;m3_seed=10"`). Material's own keys: `m3_seed` (0 to 9 = the kit's seeds Violet,
 Teal, Blue, Rose, Green, Orange, Red, Indigo, Olive, Slate; 2 = Blue, the default; 10 = from the cover). Cover only
-is the chip at the top right of Now Playing (`DISKOS_PREVIEW_INPUT="3000 tap 253 80"`; a tap on the cover brings the
-page back). `DISKOS_M3E_FRAMETIME=1` (or Debug Mode on the Disc) shows a small cost chip: on Now Playing the area LVGL
+is the chip at the top right of Now Playing (`DISKOS_PREVIEW_INPUT="3000 tap 257 80"`; a tap on the cover brings the
+page back); `work_mode=0..4` sets the play order its chip shows (In order, Shuffle, Repeat One, Repeat All, Single). `DISKOS_M3E_FRAMETIME=1` (or Debug Mode on the Disc) shows a small cost chip: on Now Playing the area LVGL
 repaints per redraw (px), its time and the backdrop's build time; in Cover only the rotation and redraw per frame. Both
 are also logged every 3 s (`m3e np:` / `m3e cover-only:` in the boot log). Keys given this way stay in the sandbox's
 `diskos.conf` until changed. `docs/assets/m3e/` has screenshots made this way (`DISKOS_PREVIEW_TRACK=8` is the long

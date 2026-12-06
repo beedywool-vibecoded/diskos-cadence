@@ -179,6 +179,8 @@ typedef struct theme_kit {
     int  (*np_cover_hit)(int x, int y);       /* 1 = a press here is on the theme's cover view (no seek: ui_np_cover_hit) */
     void (*accent_picker)(void);              /* Accent Colour opens the theme's own colour choice instead */
     int  (*keep_sharp_cover)(void);           /* 1 = the theme shows the sharp 360 px cover now (saver.c keeps it) */
+    void (*np_mode)(lv_obj_t *icon, lv_obj_t *one, int wm);   /* the play order changed (work_mode 0..4, ui.c
+                                               * mode_refresh, after its own glyph, colour and "1"): a theme's own icon */
 } theme_kit_t;
 
 const theme_kit_t *theme_kit(void);          /* the active theme's kit, entries already resolved (never NULL) */

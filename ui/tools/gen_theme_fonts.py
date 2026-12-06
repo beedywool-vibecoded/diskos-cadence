@@ -85,7 +85,8 @@ M3E_OWN = ['more_vert', 'library_music', 'album', 'queue_music', 'person', 'pale
            'chevron_right', 'check', 'close', 'search', 'play_arrow', 'pause', 'skip_previous', 'skip_next',
            'favorite', 'music_note', 'bedtime', 'equalizer', 'lyrics', 'arrow_back', 'image', 'radio_button_checked',
            'radio_button_unchecked', 'check_circle', 'timer', 'info', 'lock', 'cast', 'graphic_eq', 'repeat',
-           'arrow_right_alt', 'light_mode', 'dark_mode', 'refresh', 'library_add', 'playlist_add', 'folder']
+           'arrow_right_alt', 'light_mode', 'dark_mode', 'refresh', 'library_add', 'playlist_add', 'folder',
+           'playlist_play', 'counter_1']
 M3E_TEXT = TEXT + ',0x2212,0x00B7'
 # drawn FILLED in every face: the solid heart (the UI's "loved" glyph) and the transport keys (Material's media style)
 M3E_FILLED = {0xF004, 0xF048, 0xF04B, 0xF04C, 0xF04D, 0xF051}
