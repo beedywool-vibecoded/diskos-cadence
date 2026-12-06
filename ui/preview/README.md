@@ -41,6 +41,12 @@ Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>
 300 180 60 180"` (scripted touches), `DISKOS_PREVIEW_ZOOM` (window scale, default 2), `DISKOS_PREVIEW_TRACK`,
 `DISKOS_PREVIEW_POS_MS`, `DISKOS_PREVIEW_PAUSED=1` (the fake player's start state), `DISKOS_PREVIEW_QUIET=1`.
 The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
+`DISKOS_PREVIEW_FRAMELOG=1` logs every redraw (`[frame] t=<ms> render=<ms> px=<pixels flushed>`) to that log;
+`mq_ui-preview search:<text>` opens Search with that query's results. Japanese, Chinese and Korean beyond the
+built-in subset come from the Disc's stock `SourceHanSans-Regular.ttc` (four faces SC, TC, JP, KR, TrueType outlines;
+the UI's FreeType has no CFF): to see them, put such a file at
+`ui/out/preview/root/usr/project/config/fonts/SourceHanSans-Regular.ttc` (the `material-cjk-*` shots used Noto Sans
+CJK's four faces, cut to the sample songs' characters and converted to TrueType outlines with fontTools).
 
 ## How it is put together
 
@@ -55,7 +61,7 @@ The UI's log is `ui/out/preview/root/usr/data/diskos_boot.log`, as on the Disc.
   files inside the sandbox can be executed, `system()`/`popen()` start nothing, sockets are refused (no Wi-Fi, weather,
   Cast or AirPlay traffic), `kill()` reaches only the preview's own children, and mount/reboot/clock changes are refused.
   The preview never touches `/dev`, `/sys`, `/usr/data` or USB devices on the PC.
-- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and thirty short silent songs (FLAC and MP3; the edge cases: a long title, songs and albums without a cover, a fourteen-track album whose title and artist are too long for any line)
+- `mksandbox.py` makes the sandbox: a V2.57 Disc with the card mounted and forty-two short silent songs (FLAC and MP3; the edge cases: a long title, songs and albums without a cover, a fourteen-track album whose title and artist are too long for any line, Japanese, Chinese, Korean, mixed Latin/Japanese, Hebrew and Hindi tags)
   with generated covers, all made locally. The UI's own scanner indexes them into `song.db`, and the preview build of
   `diskos-artdec` decodes their covers, as on the Disc.
 - `fake_sh.c` is the sandbox's `/bin/sh`: it runs nothing and only answers the boot check on the player's

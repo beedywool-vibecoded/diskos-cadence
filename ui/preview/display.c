@@ -9,6 +9,7 @@
  *   DISKOS_PREVIEW_SHOT=<file.png>  write the screen to this PNG after DISKOS_PREVIEW_SHOT_MS (default 3500) and exit
  *   DISKOS_PREVIEW_INPUT="<ms> tap X Y; <ms> drag X1 Y1 X2 Y2; ..."  scripted touches (milliseconds from start)
  *   DISKOS_PREVIEW_ZOOM=<n>         window scale (default 2)
+ *   DISKOS_PREVIEW_FRAMELOG=1       log each redraw: time from start, render time, pixels flushed ("[frame] ...")
  * Window keys = the Disc's buttons: Up/Down volume, Space play/pause, Right/Left next/previous (double/triple press),
  * P power (screen off/on). Extras: Backspace = Back, Home = Home, F12 = PNG of the screen in the current folder. */
 #include "fb_pan.h"
@@ -85,8 +86,16 @@ static void present(void){
     SDL_UnlockTexture(g_tex);
     SDL_RenderClear(g_ren); SDL_RenderCopy(g_ren, g_tex, NULL, NULL); SDL_RenderPresent(g_ren);
 }
+static int g_framelog; static long g_frame_px; static struct timespec g_frame_t0;
+static void frame_ev(lv_event_t *e){
+    if(lv_event_get_code(e) == LV_EVENT_RENDER_START){ g_frame_px = 0; clock_gettime(CLOCK_MONOTONIC, &g_frame_t0); return; }
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    double ms = (t.tv_sec - g_frame_t0.tv_sec) * 1e3 + (t.tv_nsec - g_frame_t0.tv_nsec) / 1e6;
+    fprintf(stderr, "[frame] t=%u render=%.3f ms px=%ld\n", tick_cb() - g_start, ms, g_frame_px);
+}
 static void flush_cb(lv_display_t *d, const lv_area_t *a, uint8_t *px){
     const uint32_t *s = (const uint32_t *)px; int w = a->x2 - a->x1 + 1;
+    g_frame_px += (long)w * (a->y2 - a->y1 + 1);
     for(int y = a->y1; y <= a->y2; y++) if(y >= 0 && y < H)
         memcpy(&g_fb[y * W + a->x1], s + (size_t)(y - a->y1) * w, (size_t)w * 4);
     if(lv_display_flush_is_last(d)) present();
@@ -209,6 +218,10 @@ lv_display_t *fbpan_create(const char *dev){
     lv_display_set_color_format(d, LV_COLOR_FORMAT_XRGB8888);
     lv_display_set_flush_cb(d, flush_cb);
     lv_display_set_buffers(d, b1, b2, bufsz, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if((g_framelog = getenv("DISKOS_PREVIEW_FRAMELOG") != NULL)){
+        lv_display_add_event_cb(d, frame_ev, LV_EVENT_RENDER_START, NULL);
+        lv_display_add_event_cb(d, frame_ev, LV_EVENT_RENDER_READY, NULL);
+    }
     return d;
 }
 void fbpan_set_rotation(int v){ (void)v; if(lv_display_get_default()) lv_obj_invalidate(lv_screen_active()); }
