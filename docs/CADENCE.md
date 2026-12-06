@@ -1,9 +1,11 @@
 # Cadence on the Disc: protocol spec (draft 1)
 
-> **Status.** This draft is superseded: the protocol's source of truth is Cadence's `docs/disc.md` (protocol 1,
-> revision 2 for the Disc; revision 3 changed the web side only). The client is built on the `cadence-app` branch:
-> see [Built](#built-the-disc-client) at the end for what it does and how it was tested. Where this draft and disc.md
-> differ (no PIN, `mode: "off"`, the index columns, and others), disc.md wins.
+> **Status.** This draft is superseded: the protocol's source of truth is Cadence's `docs/linked-devices.md`
+> (protocol 1, the generic linked-device API under `/api/device/v1`, which replaced the Disc-only `/api/disc/v1` of
+> `docs/disc.md`; its section 14 lists the Disc's own choices). The client is built on the `cadence-app` branch: see
+> [Built](#built-the-disc-client) at the end for what it does and how it was tested. Where this draft and
+> linked-devices.md differ (paths, `ld_` tokens, no PIN, `mode: "off"`, the index columns, and others),
+> linked-devices.md wins.
 
 This document specifies how a FiiO Snowsky Disc running diskOS (`mq_ui`, C/LVGL in `ui/`, driving
 the stock `mq_player` over POSIX mqueue IPC) talks to **Cadence**, the owner's self-hosted music
@@ -1290,39 +1292,71 @@ Cadence likes <-> diskOS Favourites, Listen together on the Disc, progressive st
 
 ## Built: the Disc client
 
+Protocol: Cadence's `docs/linked-devices.md`, protocol 1 (revision 2; revision 2 changed the server's Opus output
+only). Requests go to `/api/device/v1/*` with `Authorization: Bearer ld_…` and `X-Device-Client: 1`.
+
 Files: `ui/cadence_proto.c` (parsers and JSON writers, no I/O; `ui/tests/cadence_test.c`), `cadence_http.c` (HTTP/1.1
 over `remote_tls.c`'s mbedTLS, plain HTTP only with **Allow unencrypted** and only to private addresses),
 `cadence_store.c` (the catalog: SQLite on the card, `.diskos/cadence/catalog.db`), `cadence.c` (the service: worker
-threads, link, hello, library deltas, sync, plays, live stream), `cadence_play.c` (UI thread: the Cadence play queue,
-play tracker, state reports, remote commands), `cadence_ui.c` (the screens). `tools/cadence_mock.py` is a small
-disc.md server for tests.
+threads, link, hello, library deltas, sync, plays, live stream, covers), `cadence_play.c` (UI thread: the Cadence play
+queue, play tracker, state reports, remote commands, Bluetooth next/previous), `cadence_ui.c` (the screens).
+`tools/cadence_mock.py` is a small linked-devices server for tests (`--extra N` for a large library, `/mock/throttle`
+for 429s, `coverMissing` when Show on Discord is on).
 
+- **Description** (3.6, the Disc's choices of section 14): name "Snowsky Disc", model "FiiO Snowsky Disc", the
+  firmware (`V2.57`), client `diskOS <version> / cadence 1`, icon `album`, formats mp3 flac m4a ogg opus, 192 kHz /
+  24 bit, `mono: false`, `artSize: 360`, `playlist: "m3u8"`, `folder: "Cadence"`, the microSD's total and free bytes,
+  `volumeMax: 120`, stream, sync, remote, plays and presence on. Sent with `link/start`, and with `POST hello` after an
+  update (a description revision) and when the card's free space moved by 1 GB or more.
 - **Threads.** net (REST), live (SSE, backoff 1 to 60 s), dl (stream downloads) and sync, all at the lowest CPU and
   disk priority. They publish into mutex-guarded mailboxes and wake the UI (`UI_WAKE_CADENCE`); every player command
   is sent from the UI thread (`cadence_tick`, 250 ms).
+- **429.** `too_many` holds every REST call, the sync pass and the live stream's reconnect for `Retry-After` (seconds
+  or an HTTP date, worked out against the answer's `Date`; 30 s when absent, at most an hour). A manifest answered 429
+  leaves the pass waiting and asks again after the hold. Audio downloads keep their own Retry-After.
 - **Streaming.** mq_player only plays files, so a streamed song is downloaded whole into
   `/tmp/sdcard/.diskos/cadence/stream/` (`.part` with its ETag for resume, SHA-256 checked against `Repr-Digest`,
   then renamed) and played from diskOS's reserved list slot in Single mode; the Cadence queue starts the next song
   when one ends. The next song is fetched ahead and warmed with `songs/prepare`; 503 + `Retry-After` is waited out.
   The cache keeps 300 MB or 10 % of the free space, oldest first. Two slow downloads in a row switch to the low
   profile. A song on the card plays from the card.
-- **Sync** (disc.md 6.6): Wi-Fi only, battery rules, `If-None-Match`, mode `off` never diffed, a card from another
-  account untouched until **Use this card**, removals only when the size matches the index and the manifest ended,
-  downloads through `incoming/*.part` + rename (safe on power loss), journaled `index.tsv`, covers, kept playlists
-  as `.m3u8` and as diskOS playlists after the rescan, a report at the end.
+- **Covers on Now Playing.** A Cadence song (streamed, or synced without a picture of its own) gets its catalog cover
+  from `GET art/:ref?s=360`, kept under `.diskos/cadence/art/<sha1 of the ref>.jpg`; the art worker (`ui.c`) uses it
+  after the file's own picture, so the cover, the thumbnail and Material's backdrop come from it. It is not tied to
+  Online Album Art.
+- **Next and previous.** In Single mode the stock player's next/previous have nowhere to go. While the Cadence queue
+  plays, the Disc's volume keys set to "track" (Settings, Controls: press, double press or long press; read from the
+  x2000_key events on V2.57) and Bluetooth headphones' next/previous (BlueZ calls the player's MPRIS `Next` /
+  `Previous`, watched with `dbus-monitor --system` while the queue plays) move the Cadence queue.
+- **Sync** (6.6): Wi-Fi only, battery rules, `If-None-Match` with the last complete pass's ETag (kept on the card in
+  `Cadence/.cadence/manifest.etag`, so a reboot does not diff the whole manifest again), mode `off` never diffed, a
+  card from another account untouched until **Use this card**, removals only when the size matches the index and the
+  manifest ended, downloads through `incoming/*.part` + rename (safe on power loss), journaled `index.tsv`, covers,
+  kept playlists as `.m3u8` and as diskOS playlists after the rescan, a report at the end. `sync.folder` (1 to 3
+  parts) is followed: manifest paths must be under it; files already synced under an earlier folder are moved by the
+  next pass. The index stays in `Cadence/.cadence/`.
 - **Plays.** `/usr/data/cadence/plays.jsonl` (append + fsync, 5000 kept), sent once a play counts and at its end,
-  100 per call, with the server's clock when known. Ids follow the uptime so a UI restart never repeats one.
-- **Remote and Discord.** Commands come over the live stream and are acked (`busy`, `not_found`,
-  `offline_source`); the volume is clamped to the Disc's remote limit again. State reports drive the Devices dialog
-  and the server's Discord presence. Show on Discord and remote control are set in Cadence; the Disc shows them.
+  100 per call, with the server's clock when known. Ids `d<device>-<boot>-<counter>`, the counter following the uptime
+  so a UI restart never repeats one; `via` is `storage` or `stream`.
+- **Remote and Discord.** Commands come over the live stream (tab `device-<id>`) and are acked (`busy`, `not_found`,
+  `offline_source`); the volume is clamped to the Disc's remote limit again. State reports (`state` and `device`)
+  drive the Devices dialog and the server's Discord presence. For the Disc's own files the state carries `coverHash`
+  (the SHA-256 of a JPEG of at most 256 KB beside the song: `cover.jpg`, `folder.jpg`, `front.jpg`, `album.jpg`...);
+  a `coverMissing` answer uploads it (`POST cover`) and sends the state again, once per picture. Show on Discord and
+  remote control are set in Cadence; the Disc shows them.
+- **Lists.** Songs, albums, artists, playlists and their pages are virtual lists (`rowpool.c`): the catalog is read a
+  window of 120 rows at a time, so a library of any size scrolls to its end (search shows its first 600 matches). The
+  rows are Material's linked rows, the list ends inside the circle, and CJK titles go through the theme's font chain.
 
-Tested in the host preview (`DISKOS_PREVIEW_NET=1`) against the mock and against the real Cadence server
-(`disc-link` branch, run from its test helpers with songs served from memory): link by code, library, browse,
-stream and play to the next song, sync into the sandbox card (whole library, picks, another account's card), remote
-`playSong`, `volume` and `pause` with acks, state reports and plays in the history. Screenshots:
-`docs/assets/cadence/` (Material, and Halo for a plain theme).
+Tested in the host preview (`DISKOS_PREVIEW_NET=1`) against the mock (914 songs with Japanese titles, 429 with
+`Retry-After`, `coverMissing`, a fake `dbus-monitor` sending `Next` and `Previous`) and against the real Cadence server
+(`linked-devices` branch, run unmodified from its test helpers with songs served from memory): link by code with the
+description, library, browse, stream and play to the next song, sync into the sandbox card (whole library, picks,
+`sync.folder` set to `Music/Cadence` and back), remote `playSong` and `volume` (clamped to 90) with acks, state
+reports in the Devices dialog, plays in the history with the Disc's name and icon. Screenshots: `docs/assets/cadence/`
+(Material, and Halo for a plain theme).
 
-Not done yet: covers of the Disc's own files (`coverMissing`), HEAD before GET, hardware and AVRCP next/previous
-while a Cadence queue plays in Single mode, Keep on Disc for a playlist from the Disc, lists stop at 250 rows, the
-sync ETag is not kept across a reboot (the first pass after boot asks again), cover art of streamed songs on Now
-Playing.
+Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
+GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
+there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key
+hook has no preview input (the x2000_key reader opens on the Disc only).
