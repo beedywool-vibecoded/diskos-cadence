@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "playstate.h"
+#include <stdio.h>
 
 void playstate_reset(playstate_t *ps){ ps->last_pos_ms = -1; ps->change_tick = 0; }
 
@@ -104,10 +105,14 @@ void fa_begin(firstaudio_t *f, const fa_obs *pre, int was_playing){
     f->have_last = 0;
     f->last_seq = pre->pos_seq;
     f->last_pos = 0;
+    f->song_new = 0; f->song_seen = 0;
 }
 int fa_step(firstaudio_t *f, const fa_obs *o){
     if(!f->active || !o->have_track) return 0;
-    if(o->token != f->token0){ f->token0 = o->token; f->moved = 1; f->have_last = 0; }   /* another track (or the same, loaded again) */
+    if(o->token != f->token0){                                                           /* another track (or the same, loaded again) */
+        f->token0 = o->token; f->moved = 1; f->have_last = 0;
+        if(!f->song_seen){ f->song_seen = 1; f->song_new = 1; }
+    }
     if(o->pos_seq == f->last_seq) return 0;                                              /* no fresh position frame */
     f->last_seq = o->pos_seq;
     long p = o->pos_ms;
@@ -118,4 +123,16 @@ int fa_step(firstaudio_t *f, const fa_obs *o){
     }
     f->last_pos = p; f->have_last = 1;
     return 0;
+}
+
+int play_split_line(char *buf, unsigned cap, const char *kind, const play_split_t *s){
+    if(!buf || !cap) return 0;
+    char song[48] = "song report not seen", cover[48] = "", audio[48] = "no audio yet";
+    if(s->song) snprintf(song, sizeof song, "song reported %u ms (+%u)", s->song, s->sent && s->song >= s->sent ? s->song - s->sent : s->song);
+    if(s->cover) snprintf(cover, sizeof cover, ", cover asked %u ms", s->cover);
+    if(s->audio) snprintf(audio, sizeof audio, "first audio %u ms (+%u)", s->audio,
+                          s->song && s->audio >= s->song ? s->audio - s->song : s->sent && s->audio >= s->sent ? s->audio - s->sent : s->audio);
+    int n = snprintf(buf, cap, "play: split (%s): tap 0, sent %u ms%s, %s%s, %s", kind && kind[0] ? kind : "play", s->sent,
+                     s->preamble ? " (after 0666/0657)" : "", song, cover, audio);
+    return n < 0 ? 0 : (unsigned)n >= cap ? (int)cap - 1 : n;
 }

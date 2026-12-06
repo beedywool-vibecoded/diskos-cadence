@@ -74,9 +74,18 @@ typedef struct {
     int active, moved, have_last;
     unsigned long long token0; long pos0;
     unsigned last_seq; long last_pos;
+    int song_new;                /* set by fa_step when the player first reports another song (the caller clears it) */
+    int song_seen;
 } firstaudio_t;
 /* pre: the state when the request was sent; was_playing: the play state then */
 void fa_begin(firstaudio_t *f, const fa_obs *pre, int was_playing);
 int  fa_step(firstaudio_t *f, const fa_obs *o);              /* 1 once, when the first audio is proven */
+
+/* One play's time split, for the log: every stamp in ms after the tap, 0 = not seen (song: the player reported the new
+ * song, the nearest the UI sees to the stock player's [START]; cover: the UI asked for the song's cover, so its decoder
+ * ran from there, alongside the player). preamble: 1 = 0666/0657 went before the play. Writes the line without the
+ * newline; returns its length. */
+typedef struct { unsigned sent, song, cover, audio; int preamble; } play_split_t;
+int play_split_line(char *buf, unsigned cap, const char *kind, const play_split_t *s);
 
 #endif

@@ -30,6 +30,7 @@ tests/playstate_test
 tests/m3_color_test
 tests/cadence_test
 tests/btsink_test
+tests/m3_loader_test
 
 # UI and FreeType build products
 mq_ui

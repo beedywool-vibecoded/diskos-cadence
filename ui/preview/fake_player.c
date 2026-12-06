@@ -38,6 +38,7 @@ static long g_pos;
  * 2.1 s for a 2000 x 2000 PNG cover, 0.5 s for a small one); DISKOS_PREVIEW_0657_MS = a 0657 work-mode frame while a song
  * is loaded (the player releases and re-inits its local player: 1.0 to 1.1 s), blocking the frames after it. 0 = instant. */
 static long g_start_ms, g_0657_ms;
+static int g_idle;   /* DISKOS_PREVIEW_IDLE: nothing loaded (state 2, no song) until a play */
 static uint64_t g_hold_until;   /* a started song makes no sound (no position frames) before this */
 static mqd_t g_tx = (mqd_t)-1, g_rx = (mqd_t)-1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -75,7 +76,7 @@ static void esc(char *o, size_t cap, const char *s){
 }
 static void send_state_locked(void){
     char inner[2048], song[3072], frame[4096], t[300], a[300], al[300], pa[600];
-    if(g_n == 0){ snprintf(frame + 8, sizeof frame - 8, "{\"state\":2}"); }
+    if(g_n == 0 || g_idle){ snprintf(frame + 8, sizeof frame - 8, "{\"state\":2}"); }
     else {
         song_t *s = &S[g_cur];
         esc(t, sizeof t, s->title); esc(a, sizeof a, s->artist); esc(al, sizeof al, s->album); esc(pa, sizeof pa, s->path);
@@ -131,6 +132,7 @@ static void handle(const char *f, int n){
     unsigned v = 0; if(n >= 12){ char h[5] = { f[8], f[9], f[10], f[11], 0 }; v = (unsigned)strtoul(h, 0, 16); }
     pthread_mutex_lock(&g_mu);
     if(!strcmp(tag, "0201")){
+        if(g_idle){ pthread_mutex_unlock(&g_mu); return; }   /* nothing loaded: the keys do nothing */
         if(v == 0) g_playing = !g_playing;
         else if(v == 1){ go_to_locked(g_qpos + 1); g_playing = 1; hold_start_locked(); }
         else if(v == 2){ if(g_pos > 3000) g_pos = 0; else go_to_locked(g_qpos - 1); g_playing = 1; hold_start_locked(); }
@@ -142,7 +144,7 @@ static void handle(const char *f, int n){
     else if(!strcmp(tag, "0715")){ g_volume = (int)(v > 120 ? 120 : v); send_vol_locked(); }
     else if(!strcmp(tag, "0102")){ g_single = v == 4; }
     else if(!strcmp(tag, "0100") && n >= 16 && strtol((char[5]){ f[12], f[13], f[14], f[15], 0 }, 0, 16) == 5){
-        if(load_slot_locked()){ g_list[0] = SLOT; g_list_n = 1; g_qpos = 0; g_cur = SLOT; g_pos = 0; g_playing = 1; hold_start_locked(); }
+        if(load_slot_locked()){ g_list[0] = SLOT; g_list_n = 1; g_qpos = 0; g_cur = SLOT; g_pos = 0; g_playing = 1; g_idle = 0; hold_start_locked(); }
         write_pcm_locked(); send_state_locked(); send_pos_locked();
     }
     else if(!strcmp(tag, "0657")){
@@ -157,7 +159,7 @@ static void handle(const char *f, int n){
             if(!name[0] || !strncmp(S[i].album, name, (size_t)(n - 16)) || !strncmp(S[i].artist, name, (size_t)(n - 16)))
                 g_list[nn++] = i;
         if(!nn){ for(int i = 0; i < g_n; i++) g_list[i] = i; nn = g_n; }
-        g_list_n = nn; go_to_locked(idx); g_playing = 1; hold_start_locked();
+        g_list_n = nn; go_to_locked(idx); g_playing = 1; g_idle = 0; hold_start_locked();
         write_pcm_locked(); send_state_locked(); send_pos_locked();
     }
     pthread_mutex_unlock(&g_mu);
@@ -173,6 +175,7 @@ static void *player_thread(void *arg){
         if(n > 0){ buf[n < (ssize_t)sizeof buf ? n : (ssize_t)sizeof buf - 1] = 0; handle(buf, (int)n); }
         uint64_t t = now_ms();
         pthread_mutex_lock(&g_mu);
+        if(g_idle){ last = t; pthread_mutex_unlock(&g_mu); continue; }
         if(g_playing && g_n && g_hold_until && t >= g_hold_until){ g_hold_until = 0; last_pos = 0; }   /* the first audio */
         if(g_playing && g_n && !g_hold_until){
             g_pos += (long)(t - last);
@@ -250,6 +253,7 @@ void fake_player_start(void){
     g_qpos = g_cur;
     g_pos = (e = getenv("DISKOS_PREVIEW_POS_MS")) ? atol(e) : 74000;
     g_playing = !getenv("DISKOS_PREVIEW_PAUSED");
+    if(getenv("DISKOS_PREVIEW_IDLE")){ g_idle = 1; g_playing = 0; }
     g_start_ms = (e = getenv("DISKOS_PREVIEW_START_MS")) ? atol(e) : 0;
     g_0657_ms = (e = getenv("DISKOS_PREVIEW_0657_MS")) ? atol(e) : 0;
     pthread_mutex_lock(&g_mu);

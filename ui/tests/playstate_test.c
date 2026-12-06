@@ -4,6 +4,7 @@
  * needed; each case uses its own playstate_t. Built under ASan/UBSan via tests/Makefile. */
 #include <stdio.h>
 #include "playstate.h"
+#include <string.h>
 
 static int fails = 0;
 #define CHECK(c,m) do{ if(!(c)){ printf("  FAIL: %s\n", m); fails++; } }while(0)
@@ -139,6 +140,20 @@ int main(void){
       o.pos_seq = 0; CHECK(fa_step(&f,&o)==0, "no fresh frame: not yet");
       o.pos_ms = 480; o.pos_seq = 50; CHECK(fa_step(&f,&o)==1, "first advancing frame: first audio");
       o.pos_ms = 980; o.pos_seq = 51; CHECK(fa_step(&f,&o)==0, "only once"); }
+    { firstaudio_t f; fa_obs o = {1, 5, 60000, 40};                     /* the song report, once */
+      fa_begin(&f,&o,1);
+      CHECK(f.song_new==0, "nothing reported yet");
+      o.pos_ms = 60500; o.pos_seq = 41; fa_step(&f,&o); CHECK(f.song_new==0, "old song: no report");
+      o.token = 6; o.pos_ms = 0; o.pos_seq = 0; fa_step(&f,&o); CHECK(f.song_new==1, "new token: the song is reported");
+      f.song_new = 0; o.token = 7; fa_step(&f,&o); CHECK(f.song_new==0, "a second change is not a new report"); }
+    { char b[200]; play_split_t s = { 95, 2300, 2310, 2420, 0 };
+      play_split_line(b, sizeof b, "Library", &s);
+      if(strcmp(b, "play: split (Library): tap 0, sent 95 ms, song reported 2300 ms (+2205), cover asked 2310 ms, first audio 2420 ms (+120)")){ puts(b); CHECK(0, "split line, Library"); }
+      play_split_t p = { 1210, 0, 0, 3320, 1 };
+      play_split_line(b, sizeof b, "next", &p);
+      if(strcmp(b, "play: split (next): tap 0, sent 1210 ms (after 0666/0657), song report not seen, first audio 3320 ms (+2110)")){ puts(b); CHECK(0, "split line, next"); }
+      play_split_t q = { 80, 400, 0, 0, 0 };
+      CHECK(play_split_line(b, 20, NULL, &q) == 19 && strlen(b) == 19, "cut to the buffer"); }
     /* 16. the same song tapped again (same identity): it starts over, then advances */
     { firstaudio_t f; fa_obs o = {1, 5, 90000, 40};
       fa_begin(&f,&o,1);

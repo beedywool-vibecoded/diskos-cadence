@@ -1651,6 +1651,45 @@ static void m3e_qs_tile(lv_obj_t *c, lv_obj_t *g, lv_obj_t *cap, int on, int tog
     if(cap) lv_obj_set_style_text_color(cap, C(s->on_sv), 0);
 }
 
+/* the drawer's player row: a full-width pill in the off tiles' surface (surface container high), the note in a primary
+ * circle at the left end (the Home mini player's play key colours), title · artist in on-surface, the small play state
+ * at the right end in on-surface-variant (graphic_eq while it plays, pause while paused); nothing loaded = dimmed */
+static void m3e_qs_player(lv_obj_t *pill, lv_obj_t *icon, lv_obj_t *text, lv_obj_t *state, int loaded, int playing){
+    const m3_scheme_t *s = S();
+    kit_isolate(pill);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill, C(s->sch), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(pill, pressed(s->sch, s->on_surface), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(pill, 0, 0);
+    lv_obj_set_style_shadow_width(pill, 0, 0);
+    lv_obj_set_style_opa(pill, loaded ? LV_OPA_COVER : LV_OPA_50, 0);
+    squish(pill);
+    if(icon){
+        lv_label_set_text(icon, "\xEE\x8E\xA1");                     /* U+E3A1 audiotrack */
+        lv_obj_set_style_text_font(icon, &diskos_m3e_iconf_20, 0);
+        lv_obj_set_style_text_color(icon, C(s->on_primary), 0);
+        lv_obj_set_size(icon, 32, 32);
+        lv_obj_set_style_radius(icon, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(icon, C(s->primary), 0);
+        lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_pad_top(icon, 0, 0);
+        lv_obj_align(icon, LV_ALIGN_LEFT_MID, 6, 0);
+        ui_glyph_center_ink(icon);
+    }
+    if(text){
+        lv_obj_set_style_text_font(text, TXT(ui_16), 0);
+        lv_obj_set_style_text_color(text, C(s->on_surface), 0);
+    }
+    if(state){
+        lv_label_set_text(state, !loaded ? "" : playing ? "\xEE\x86\xB8" : "\xEE\x80\xB4");   /* U+E1B8 graphic_eq, U+E034 pause */
+        lv_obj_set_style_text_font(state, &diskos_m3e_icon_20, 0);
+        lv_obj_set_style_text_color(state, C(s->on_sv), 0);
+        lv_obj_align(state, LV_ALIGN_RIGHT_MID, -14, 0);
+    }
+}
+
 /* ================================================================ the seed picker (Settings > Accent Colour) */
 static lv_obj_t *g_pick_scrim;
 static void pick_close(void){ if(g_pick_scrim){ lv_obj_delete_async(g_pick_scrim); g_pick_scrim = NULL; } }
@@ -1932,7 +1971,7 @@ static void ld_set(lv_obj_t **slot, lv_obj_t *key, lv_obj_t *glyph, lv_obj_t *sp
         if(!o) return;
         kit_isolate(o);
         lv_obj_add_flag(o, LV_OBJ_FLAG_IGNORE_LAYOUT);
-        lv_obj_align(o, LV_ALIGN_CENTER, 0, 0);
+        m3_loader_center(o);                                    /* on the key's centre, whatever its padding */
         track(slot, o);
         if(glyph) lv_obj_set_style_text_opa(glyph, LV_OPA_TRANSP, 0);
     } else {
@@ -1991,7 +2030,7 @@ static void m3e_accent(lv_color_t accent){
 
 const theme_kit_t theme_kit_m3e = {
     .id = "m3e", .header = m3e_header, .style = m3e_style, .home = m3e_home, .home_progress = m3e_home_progress,
-    .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile,
+    .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile, .qs_player = m3e_qs_player,
     .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast,
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
     .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1, .header_snap = 1,

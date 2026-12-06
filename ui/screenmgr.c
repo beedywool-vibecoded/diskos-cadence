@@ -452,6 +452,20 @@ void screen_show(int which)
     transition(from, which, +1);
 }
 
+/* From the Quick Settings drawer: the drawer closes with its own animation onto `which`, which takes the drawer's place
+ * in the history, so Back goes where the drawer was pulled down from, never back into the drawer. A screen already in
+ * the history is returned to (the drawer closes onto it). */
+void screen_show_from_drawer(int which)
+{
+    if (which < 0 || which >= SCR_COUNT) return;
+    if (s_current != SCR_QUICK) { screen_show(which); return; }
+    for (int i = s_sp - 1; i >= 0; i--)
+        if (s_stack[i] == which) { screen_return_to(which); return; }
+    int from = s_current;
+    s_current = which;
+    transition(from, which, +1);
+}
+
 /* Explicit returns also support ordinary screens: use their nearest occurrence. */
 void screen_return_to(int which)
 {

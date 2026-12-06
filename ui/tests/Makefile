@@ -20,20 +20,24 @@ m3_color_test: ../m3_color.c m3_color_test.c ../m3_color.h m3_color_vectors.h
 
 btsink_test: ../btsink_proto.c btsink_test.c ../btsink_proto.h
 	$(CC) $(CFLAGS) -I.. ../btsink_proto.c btsink_test.c -o $@
+m3_loader_test: m3_loader_test.c ../m3_loader_geom.h ../m3_loader_shapes.inc
+	$(CC) $(CFLAGS) -I.. m3_loader_test.c -lm -o $@
 cadence_test: ../cadence_proto.c ../dispname.c cadence_test.c ../cadence_proto.h ../dispname.h
 	$(CC) $(CFLAGS) -I.. ../cadence_proto.c ../dispname.c cadence_test.c -o $@
 
 .PHONY: run clean
-run: config_test playstate_test m3_color_test cadence_test btsink_test
+run: config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
 	@echo "--- m3_color ---"
 	./m3_color_test
+	@echo "--- m3_loader ---"
+	./m3_loader_test
 	@echo "--- cadence ---"
 	./cadence_test
 	@echo "--- btsink ---"
 	./btsink_test
 
 clean:
-	rm -f config_test playstate_test m3_color_test cadence_test btsink_test
+	rm -f config_test playstate_test m3_color_test m3_loader_test cadence_test btsink_test

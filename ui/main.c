@@ -2144,12 +2144,28 @@ static int local_preamble_needed(void){
     fprintf(stderr, "play: no 0666/0657 preamble (a local song is loaded in LOCALPLAYER)\n");
     return 0;
 }
+/* 1 when ui_play_list_ex will send the whole 0666/0657 preamble itself (the same test it makes, minus the
+ * local_preamble_needed() part): a type-5 play then needs no 0657 of its own first. */
+static int full_preamble_follows(void){
+    return fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent();
+}
+static uint32_t g_preamble_pending;   /* tick+1 when 0666/0657 went out for the play being sent now (the per-play split log) */
+/* The LOCALPLAYER work-mode before a type-5 play (playlists, album / artist plans, Cadence) from an idle player. On V2.40
+ * and V2.57, when ui_play_list_ex sends the whole 0666/0657 preamble right after, this 0657 was a second one: the
+ * player ran 0657, 0666, 0657 in a row (each one re-inits its local player) before the play. Now it is only sent
+ * where it is the only one (V2.09, V2.28, or under a playing song where the preamble is skipped). */
+static void type5_workmode(void){
+    if(ui_get_source_mode() != 0 || g_route_mac[0] || !local_preamble_needed()) return;
+    if(full_preamble_follows()){ fprintf(stderr, "play: one 0657 (the 0666/0657 preamble follows)\n"); return; }
+    ipc_send_cmd("0657000C0008");
+    g_preamble_pending = lv_tick_get() + 1;
+}
 /* ---- a song that is loading: the play key's loader and the "first audio" log ----
  * From the tap (the last touch-down, if it was under 3 s ago) to the first position frame that proves audio of the new
  * song (playstate.c fa_step), or while the Cadence queue waits for a song (cadence_play_loading). The theme replaces
  * the play key's icon by its loader after 300 ms, for 500 ms at least (loadvis_step: the kit's timing). */
 static uint32_t g_tap_tick;
-static struct { int active; uint32_t t0; char kind[16]; firstaudio_t fa; } g_load;
+static struct { int active; uint32_t t0; char kind[16]; firstaudio_t fa; play_split_t split; } g_load;
 static loadvis_t g_loadvis;
 static int g_load_shown;
 static fa_obs load_obs(const track_state_t *st){
@@ -2162,7 +2178,9 @@ void ui_load_begin(const char *kind){
     if(!g_load.active){            /* a request while one loads (Cadence asks the player, next twice) keeps the first tap */
         g_load.t0 = g_tap_tick && now - g_tap_tick < 3000 ? g_tap_tick : now;
         snprintf(g_load.kind, sizeof g_load.kind, "%s", kind ? kind : "play");
+        memset(&g_load.split, 0, sizeof g_load.split);
     }
+    if(g_preamble_pending){ g_load.split.preamble = now - (g_preamble_pending - 1) < 3000; g_preamble_pending = 0; }
     g_load.active = 1;
     fa_obs o = load_obs(&st);
     fa_begin(&g_load.fa, &o, ui_is_playing());
@@ -2175,7 +2193,20 @@ void ui_load_cancel(const char *why){
 }
 int ui_load_showing(void){ return g_load_shown; }
 static void load_note_sent(void){
-    if(g_load.active) fprintf(stderr, "play: sent %u ms after the tap (%s)\n", (unsigned)(lv_tick_get() - g_load.t0), g_load.kind);
+    if(!g_load.active) return;
+    unsigned ms = (unsigned)(lv_tick_get() - g_load.t0);
+    if(!g_load.split.sent) g_load.split.sent = ms ? ms : 1;
+    fprintf(stderr, "play: sent %u ms after the tap (%s)\n", ms, g_load.kind);
+}
+void ui_load_note_sent(void){ load_note_sent(); }
+/* ui.c asks for the new song's cover (its decoder then runs alongside the player's own cover decode) */
+void ui_load_note_cover(void){
+    if(g_load.active && !g_load.split.cover){ unsigned ms = (unsigned)(lv_tick_get() - g_load.t0); g_load.split.cover = ms ? ms : 1; }
+}
+static void load_split_log(void){
+    char line[256];
+    play_split_line(line, sizeof line, g_load.kind, &g_load.split);
+    fprintf(stderr, "%s\n", line);
 }
 static uint32_t load_tick(const track_state_t *st){   /* every main-loop pass; returns the next deadline (0 none) */
     uint32_t now = lv_tick_get();
@@ -2183,12 +2214,17 @@ static uint32_t load_tick(const track_state_t *st){   /* every main-loop pass; r
     if(cad && !g_load.active) ui_load_begin("Cadence");
     if(g_load.active){
         fa_obs o = load_obs(st);
-        if(fa_step(&g_load.fa, &o)){
+        int heard = fa_step(&g_load.fa, &o);
+        if(g_load.fa.song_new){ g_load.fa.song_new = 0; if(!g_load.split.song) g_load.split.song = (unsigned)(now - g_load.t0) ? (unsigned)(now - g_load.t0) : 1; }
+        if(heard){
             g_load.active = 0;
-            fprintf(stderr, "play: first audio %u ms after the tap (%s)\n", (unsigned)(now - g_load.t0), g_load.kind); fflush(stderr);
+            g_load.split.audio = (unsigned)(now - g_load.t0) ? (unsigned)(now - g_load.t0) : 1;
+            fprintf(stderr, "play: first audio %u ms after the tap (%s)\n", (unsigned)(now - g_load.t0), g_load.kind);
+            load_split_log(); fflush(stderr);
         } else if(!cad && now - g_load.t0 >= 20000){
             g_load.active = 0;
-            fprintf(stderr, "play: no audio 20 s after the tap (%s)\n", g_load.kind); fflush(stderr);
+            fprintf(stderr, "play: no audio 20 s after the tap (%s)\n", g_load.kind);
+            load_split_log(); fflush(stderr);
         }
     }
     int pending = g_load.active || cad;
@@ -2242,6 +2278,7 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     int recent_play = play_recent();
     if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play &&
        local_preamble_needed()){
+        g_preamble_pending = lv_tick_get() + 1;
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     {   /* always rebuild: the player's queue can change under us (Play Through Folders), so no type-0 shortcut */
@@ -2294,7 +2331,7 @@ int ui_play_playlist(long pid, int pos){
     if(n <= 0){ ui_toast("Couldn't prepare playlist - try again"); return 0; }
     g_book_single_mode = 0;                                 /* not a book */
     send_play_mode(cfg_get_int("work_mode", 0));  /* set the music play-mode explicitly - a song-row tap in a playlist does not, and a prior book left Single */
-    if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
+    type5_workmode();  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
     if(pos < 1) pos = 1;
     int ppos = mdb_reserved_slot_player_pos(pid, pos);      /* the tapped row in the player's read of the slot */
     if(ppos < 1){ ui_toast("Couldn't find that song"); return 0; }   /* never start a guessed, possibly different song */
@@ -2314,6 +2351,7 @@ int ui_queue_jump(int ord1){
     ui_disarm_book_eoc();
     if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent() &&
        local_preamble_needed()){
+        g_preamble_pending = lv_tick_get() + 1;
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     ui_note_transport_sent();
@@ -2338,7 +2376,7 @@ int ui_play_plan(mdb_plan_t *plan, int song_id){
         if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
         g_book_single_mode = 0;
         send_play_mode(cfg_get_int("work_mode", 0));
-        if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");
+        type5_workmode();
         return ui_play_list_ex(5, "", pos, -1);
     }
     if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
@@ -2561,7 +2599,7 @@ int ui_play_cadence_file(const char *path, const char *title, const char *artist
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
     if(!path || !*path || strlen(path) >= TRACK_PATH_MAX) return 0;
     if(!mdb_reserved_slot_set_track(path, title, artist, album, dur_ms)){ ui_toast("Couldn't play that song"); return 0; }
-    if(ui_get_source_mode() == 0 && !g_route_mac[0] && local_preamble_needed()) ipc_send_cmd("0657000C0008");   /* LOCALPLAYER work-mode, as ui_play_book */
+    type5_workmode();                                       /* LOCALPLAYER work-mode, as ui_play_book */
     if(send_play_mode(4) != 0){ ui_toast("Couldn't play that song"); return 0; }   /* Single: the file ends, Cadence plays the next */
     g_book_single_mode = 1;                                 /* the next music play restores the person's play-mode */
     if(!ui_play_list(5, "", 1)) return 0;

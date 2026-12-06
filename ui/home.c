@@ -380,9 +380,20 @@ static void np_fit(int force){
 static void np_fit_async(void *p){ (void)p; np_fit(1); }
 
 static int g_rx_owned;   /* a receiver drives the capsule: main.c's local pushes are ignored until it lets go */
+/* what the capsule shows, for the Quick Settings player row (home_np_peek) */
+static struct { int loaded, playing; char title[160], artist[160]; } g_peek;
+int home_np_peek(char *title, int tcap, char *artist, int acap, int *playing){
+    if(title && tcap > 0) snprintf(title, (size_t)tcap, "%s", g_peek.title);
+    if(artist && acap > 0) snprintf(artist, (size_t)acap, "%s", g_peek.artist);
+    if(playing) *playing = g_peek.playing;
+    return g_peek.loaded;
+}
 static void now_playing_apply(const char *title, const char *artist, lv_color_t accent, bool playing)
 {
     g_accent = accent;
+    g_peek.loaded = title != NULL; g_peek.playing = playing ? 1 : 0;
+    snprintf(g_peek.title, sizeof g_peek.title, "%s", title ? title : "");
+    snprintf(g_peek.artist, sizeof g_peek.artist, "%s", artist ? artist : "");
 
     int changed = ui_label_set_changed(g_np_title, title ? title : tr("Not Playing"));
     changed |= ui_label_set_changed(g_np_artist, artist ? artist : tr("Library"));

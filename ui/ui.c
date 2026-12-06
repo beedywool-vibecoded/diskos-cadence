@@ -601,6 +601,7 @@ static int transport_local(const char *cmd)
     else ui_load_begin(is_next ? "next" : "previous");
     ui_note_transport_sent();
     if(ipc_send_cmd(cmd) < 0){ if(!is_toggle) ui_load_cancel("not sent"); ui_toast("Player busy - try again"); return -1; }
+    if(!is_toggle) ui_load_note_sent();
     if(is_toggle){
         ui_pp_tap_hint();
         ui_pp_glyph(btn_pp, ui_pp_icon_playing(ui_is_playing()));
@@ -2478,6 +2479,7 @@ static void update_cover_for_path(const track_state_t *st)
     /* ALWAYS target the non-displayed buffer so an in-flight decode never
      * overwrites the /tmp BMP the shown art may still reference. */
     int nidx = displayed_idx ^ 1;
+    ui_load_note_cover();
     art_req_t job; memset(&job, 0, sizeof job);
     job.idx = nidx;
     /* The allocated previous pixels may be retained while hidden; only the

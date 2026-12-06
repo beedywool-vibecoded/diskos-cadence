@@ -1453,6 +1453,48 @@ frames in this mode (then they agree). No cover: BIP needs obexd, absent on V2.5
   the UI (now logged as `ipc: /player is not there yet …`). Bluetooth DAC: a phone's first report with "Not
   Provided" or an empty title now shows the player's name (or "Phone"), never "Not Provided".
 
+1.0.3 (epoch 4), from the owner's report on 1.0.2 ("still long when starting a song, the spinner is not centred on
+the button"):
+
+- **The loader off centre (Now Playing).** The loader is a child of the play key, and the Now Playing play key is a
+  76 px glyph label whose padding centres its icon (`glyph_box`: 17 px on top, 2 px on the left, -2 px on the right).
+  LVGL 9 centres a child in its parent's content box, which that padding moves, so the shape sat 8 px low and 2 px
+  right (measured in the preview: centroid offset +1.0..+2.0 x, +6.8..+8.0 y over 16 frames). `m3_loader_center()`
+  now places it on the key's whole box (`m3g_center_offset`). Second, smaller cause: each shape turned about its 100-unit
+  box centre, not its own centre (the pentagon's area centroid is 3.7 units low, so it circled 1.4 px), and the oval's
+  tips (57.8 units from the centre) were clipped by the 40 px image when turned. The shapes are now moved so their area
+  centroid is the centre they turn about, and the image is sized to the farthest point (46 px large, 24 px small,
+  `m3_loader_geom.h`, `ui/tests/m3_loader_test.c`). After: Now Playing 0.0 / 0.0 px, Home +0.0 x / +0.3 y, Cover only
+  +0.0..+0.1 px (Home and Cover only were already within 0.6 px; no padding there). Crops with the key's centre
+  marked, eight frames each: `loader-centre-{now-playing,home,cover-only}-{before,after}.png`.
+- **Start time.** How much is the cover: of a Library tap measured on the Disc for 1.0.2 (paused, a 2000 x 2000 PNG
+  embedded cover), about 2.1 s of the 2.2 s to first audio is the stock player decoding that cover before `[START]`;
+  the owner chose to leave it (no shim, no player setting, no file changes). What is ours, looked at again:
+  - the preamble is already skipped under a loaded song; from idle (nothing loaded, or after another source) it stays
+    (V2.40 and V2.57 need 0666/0657 there, or the play can hang trying a Bluetooth output).
+  - fixed: a type-5 play (a playlist, an album or artist plan, a Cadence song) from idle on V2.40 / V2.57 sent
+    0657, then the whole 0666 + 0657 preamble: two work-mode inits in a row. The first one is now left out when the
+    preamble follows (`type5_workmode`, log `play: one 0657 (the 0666/0657 preamble follows)`).
+  - DB work before the send, the play frame and the loader cost 20 ms on the PC from the release of the finger (66 ms
+    after the touch-down with the preview's 80 ms tap); the Disc's numbers come with the new log line.
+  - our cover decode (diskos-artdec) is asked when the player reports the new song and is cached once per file
+    (`artcache`); the next songs' covers are made ahead at nice 15. Cadence already fetches the next song ahead.
+  - a new line per play splits the time: `play: split (Library): tap 0, sent 66 ms, song reported 1167 ms (+1101),
+    cover asked 1167 ms, first audio 3305 ms (+2138)` (from idle in the preview with `DISKOS_PREVIEW_0657_MS=1100`,
+    `DISKOS_PREVIEW_START_MS=2100`; `(after 0666/0657)` when the preamble went out). The song report is the nearest the
+    UI sees to the stock `[START]`: on the Disc, a large gap between it and first audio is the cover decode; a gap
+    between sent and the report is the preamble or the list build.
+- **Quick Settings: the player.** A full-width pill above the brightness bar: the note in a primary circle, title ·
+  artist on one line (scrolling when long, cut with "..." when Animations are off), the small play state at the right
+  end (graphic_eq while it plays, pause while paused). A tap closes the drawer with its own animation onto Now Playing,
+  which takes the drawer's place in the history (Back goes where the drawer was pulled from). Nothing loaded: it stays,
+  dimmed, "Nothing playing", and a tap does nothing, so the layout never moves with the music. It is shown whenever the
+  stack still clears the round top edge with it: always with the default layout; with the transport row on only up to
+  three tiles (with the transport row and four to five tiles there is no room). Terminal lays the drawer out itself and
+  has no pill. Screenshots: `qs-player.png`, `qs-player-paused.png`, `qs-player-nothing-loaded.png`, `qs-player-tap.png`
+  (tap, the drawer going up, Now Playing, Back to Home). Preview: `DISKOS_PREVIEW_IDLE=1` starts the fake player with
+  nothing loaded.
+
 Not done yet: covers embedded in the Disc's own files (only a sidecar JPEG is sent for `coverMissing`), HEAD before
 GET, Keep on device for a playlist from the Disc, hardware next/previous on firmware other than V2.57 (no key reader
 there); the AVRCP watcher is proven in the preview only (`dbus-monitor` on the Disc's system bus is untested) and the key

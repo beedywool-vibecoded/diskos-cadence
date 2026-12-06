@@ -45,7 +45,8 @@ Environment: `DISKOS_PREVIEW_HEADLESS=1` (no window), `DISKOS_PREVIEW_SHOT=<png>
 the button). `DISKOS_PREVIEW_START_MS` holds the position frames for that many ms after each play, next or previous
 (the Disc's stock player takes about 2 s to decode a large embedded cover before `[START]`), and
 `DISKOS_PREVIEW_0657_MS` makes a `0657` work-mode frame sent while a song is loaded take that long (about 1100 ms on
-the Disc): with them the play button's loader and the `play: first audio X ms after the tap` log can be seen. `DISKOS_PREVIEW_NET=1` lets the UI open TCP connections
+the Disc) (`DISKOS_PREVIEW_IDLE=1` starts the fake player with nothing loaded, as after a stop: a play then goes out after
+the 0666/0657 preamble): with them the play button's loader and the `play: first audio X ms after the tap` log can be seen. `DISKOS_PREVIEW_NET=1` lets the UI open TCP connections
 to 127.0.0.1 only (anything else stays blocked) and stands in for Wi-Fi, for Cadence against `tools/cadence_mock.py`
 or a local Cadence server. A first argument opens a screen: `cadence`, or `cadence:` plus `link`, `sync`, `settings`,
 `songs`, `albums`, `liked` or `playlists`.

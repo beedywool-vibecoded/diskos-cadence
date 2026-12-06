@@ -83,6 +83,9 @@ static lv_obj_t *g_qs_root;
 static lv_obj_t *g_bright;
 static lv_obj_t *g_prev_glyph, *g_next_glyph;
 static lv_obj_t *g_pp_glyph;                 /* transport play/pause glyph (NULL when transport is off) */
+static lv_obj_t *g_pl, *g_pl_icon, *g_pl_text, *g_pl_state;   /* the player row (NULL when it does not fit) */
+static char g_pl_shown[330];                 /* the line it shows, so a refresh with the same song does not restart the scroll */
+static int g_pl_loaded = -1, g_pl_playing = -1;
 static lv_obj_t *g_tile_dot[QT_COUNT];       /* the circle per shown tile, recoloured on refresh */
 static lv_obj_t *g_tile_lbl[QT_COUNT];       /* its caption (the ring style colours it too) */
 static lv_obj_t *dim_tile, *dim_cap;         /* the Favourite tile (circle, caption) currently dimmed while casting (cleared when the tiles are rebuilt) */
@@ -366,6 +369,66 @@ static void build_transport(lv_obj_t *root, int y){
     if(g_pp_glyph) ui_pp_glyph(g_pp_glyph, ui_transport_playing());
 }
 
+/* ---- the player row: a pill above the brightness bar that closes the drawer onto Now Playing -------- *
+ * Shown whenever it fits the stack (always with the default layout; with the transport row on it needs one tile row
+ * at most), so it never comes and goes with the music: with nothing loaded it stays, dimmed, and a tap does nothing. */
+#define QS_PL_W 216
+#define QS_PL_H 44
+static void player_cb(lv_event_t *e){
+    if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    if(!home_np_peek(NULL, 0, NULL, 0, NULL)) return;           /* nothing loaded: nothing to open */
+    screen_show_from_drawer(SCR_NOWPLAYING);
+}
+static void player_sync(int force){
+    if(!g_pl) return;
+    char t[160], a[160], line[330]; int playing = 0;
+    int loaded = home_np_peek(t, sizeof t, a, sizeof a, &playing);
+    if(loaded && a[0]) snprintf(line, sizeof line, "%s \xC2\xB7 %s", t, a);   /* title · artist */
+    else snprintf(line, sizeof line, "%s", loaded ? t : tr("Nothing playing"));
+    if(force || strcmp(line, g_pl_shown)){ snprintf(g_pl_shown, sizeof g_pl_shown, "%s", line); lv_label_set_text(g_pl_text, line); }
+    if(!force && loaded == g_pl_loaded && playing == g_pl_playing) return;
+    g_pl_loaded = loaded; g_pl_playing = playing;
+    if(loaded) lv_obj_add_flag(g_pl, LV_OBJ_FLAG_CLICKABLE); else lv_obj_remove_flag(g_pl, LV_OBJ_FLAG_CLICKABLE);
+    if(theme_kit()->qs_player){ theme_kit()->qs_player(g_pl, g_pl_icon, g_pl_text, g_pl_state, loaded, playing); return; }
+    lv_label_set_text(g_pl_state, !loaded ? "" : playing ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE);
+    lv_obj_set_style_opa(g_pl, loaded ? LV_OPA_COVER : LV_OPA_50, 0);
+}
+static void build_player(lv_obj_t *root, int y){
+    lv_obj_t *b = lv_button_create(root);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, QS_PL_W, QS_PL_H);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(b, QS_PL_H / 2, 0);
+    lv_obj_set_style_bg_color(b, TC(SURFACE), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(b, 4);
+    ui_on(b, player_cb, LV_EVENT_CLICKED, NULL, "quicksettings.player", UI_CORE);
+    lv_obj_t *ic = lv_label_create(b);                          /* the note, in a circle at the left end */
+    lv_obj_remove_flag(ic, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(ic, LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_font(ic, TF(UI_16), 0);
+    lv_obj_set_style_text_color(ic, TC(TEXT_PRIMARY), 0);
+    lv_obj_align(ic, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_t *tx = lv_label_create(b);                          /* title · artist, one line, scrolling when long */
+    lv_obj_remove_flag(tx, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_long_mode(tx, screen_anim_on() ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
+    lv_obj_set_width(tx, QS_PL_W - 46 - 40);
+    lv_obj_set_style_text_font(tx, TF(UI_16), 0);
+    lv_obj_set_style_text_color(tx, TC(TEXT_PRIMARY), 0);
+    lv_obj_align(tx, LV_ALIGN_LEFT_MID, 46, 0);
+    lv_obj_t *st = lv_label_create(b);                          /* the small play state at the right end */
+    lv_obj_remove_flag(st, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(st, "");
+    lv_obj_set_style_text_font(st, TF(UI_16), 0);
+    lv_obj_set_style_text_color(st, TC(TEXT_SECONDARY), 0);
+    lv_obj_align(st, LV_ALIGN_RIGHT_MID, -16, 0);
+    g_pl = b; g_pl_icon = ic; g_pl_text = tx; g_pl_state = st;
+    g_pl_shown[0] = 0; g_pl_loaded = g_pl_playing = -1;
+    player_sync(1);
+}
+
 /* ---- brightness bar ---------------------------------------------------------------------------- */
 static void bright_change_cb(lv_event_t *e){ if(!theme_outdoor()) ui_backlight(lv_slider_get_value(lv_event_get_target(e))); }
 static void bright_release_cb(lv_event_t *e){ if(!theme_outdoor()) ui_set_brightness(lv_slider_get_value(lv_event_get_target(e))); }
@@ -414,6 +477,7 @@ void quicksettings_build(void){
     if(!g_qs_root) return;
     lv_obj_clean(g_qs_root);
     g_bright = NULL; g_pp_glyph = NULL; g_prev_glyph = NULL; g_next_glyph = NULL;
+    g_pl = g_pl_icon = g_pl_text = g_pl_state = NULL;
     for(int i=0;i<QT_COUNT;i++){ g_tile_dot[i] = NULL; g_tile_lbl[i] = NULL; }
     dim_tile = dim_cap = NULL;
     g_beam_raw[0] = 0; g_beam_on = -1;
@@ -438,9 +502,15 @@ void quicksettings_build(void){
     const int H_BR = 34, H_TR = 56, H_ROW = 80, GAP = 14;
     int nblocks = 1 + have_tr + rows;                 /* brightness is always present */
     int total = H_BR + (have_tr ? H_TR : 0) + rows*H_ROW + (nblocks > 1 ? (nblocks-1)*GAP : 0);
+    /* the player row goes on top when the stack still starts clear of the round top edge (y 44) with it: always with
+     * the default layout (222 px), with the transport row on only up to one tile row; a theme that lays the drawer out
+     * itself (Terminal) keeps its own */
+    int have_pl = !theme_kit()->quicksettings && 185 - (total + QS_PL_H + GAP)/2 >= 44;
+    if(have_pl) total += QS_PL_H + GAP;
     int y = 185 - total/2;                            /* centre the stack a touch below the middle */
     if(y < 44) y = 44;                                /* clear of the round top edge */
 
+    if(have_pl){ build_player(g_qs_root, y); y += QS_PL_H + GAP; }
     build_brightness(g_qs_root, y);  y += H_BR + GAP;
     if(have_tr){ build_transport(g_qs_root, y); y += H_TR + GAP; }
 
@@ -478,6 +548,7 @@ void quicksettings_refresh(int playing){
         lv_label_set_text(g_next_glyph, book ? "+30" : LV_SYMBOL_NEXT);
         lv_obj_set_style_text_font(g_next_glyph, book ? TF(UI_16) : TF(UI_22), 0);
     }
+    player_sync(0);
     beam_sync();
     for(int i=0;i<QT_COUNT;i++){
         if(!g_tile_dot[i]) continue;

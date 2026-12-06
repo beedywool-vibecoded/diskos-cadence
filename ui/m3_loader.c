@@ -17,61 +17,26 @@
 #include <string.h>
 
 #include "m3_loader_shapes.inc"
+#include "m3_loader_geom.h"
 #define NSHAPES ((int)(sizeof LOADER_PATHS / sizeof LOADER_PATHS[0]))
 #define STEP_MS 700
 #define TURN_DEG 140
 #define SPRING_MS 650
-#define FLAT 8                                   /* line segments per cubic */
 #define SUB 4                                    /* sub-scanlines per pixel row */
 
-/* the shapes flattened once, in the 100-unit box */
-typedef struct { float *xy; int n; } poly_t;
+/* the shapes flattened once, in the 100-unit box, each moved so its area centroid is the box's centre (50, 50): the
+ * turn is about that point, so the shape's visual centre stays still at every angle (the pentagon's centroid is 3.7
+ * units below its box centre: turned about the box centre it circled 1.4 px around the key's centre). g_reach is the
+ * farthest point from the centre over all shapes (the oval's tips: 57.8 units), which sizes the image so no angle clips. */
 static poly_t g_poly[NSHAPES];
 static int g_poly_ok;
+static float g_reach = 50.f;
 
-static const char *num(const char *p, float *out){
-    while(*p == ' ' || *p == ',') p++;
-    char *end; *out = strtof(p, &end);
-    return end;
-}
-static int flatten(const char *d, poly_t *pl){
-    int cap = 16, n = 0;
-    float *xy = malloc(sizeof(float) * 2 * cap), cx = 0, cy = 0;
-    if(!xy) return 0;
-    for(const char *p = d; *p; ){
-        char c = *p;
-        if(c == ' ' || c == ','){ p++; continue; }
-        if(c == 'Z'){ p++; continue; }
-        if(c == 'M'){ p = num(p + 1, &cx); p = num(p, &cy); xy[n * 2] = cx; xy[n * 2 + 1] = cy; n++; continue; }
-        if(c == 'C' || c == '-' || c == '.' || (c >= '0' && c <= '9')){
-            if(c == 'C') p++;
-            float x1, y1, x2, y2, x, y;
-            p = num(p, &x1); p = num(p, &y1); p = num(p, &x2); p = num(p, &y2); p = num(p, &x); p = num(p, &y);
-            if(n + FLAT >= cap){
-                cap = (n + FLAT) * 2;
-                float *g = realloc(xy, sizeof(float) * 2 * cap);
-                if(!g){ free(xy); return 0; }
-                xy = g;
-            }
-            for(int k = 1; k <= FLAT; k++){
-                float t = (float)k / FLAT, u = 1 - t;
-                float b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t;
-                xy[n * 2] = b0 * cx + b1 * x1 + b2 * x2 + b3 * x;
-                xy[n * 2 + 1] = b0 * cy + b1 * y1 + b2 * y2 + b3 * y;
-                n++;
-            }
-            cx = x; cy = y;
-            continue;
-        }
-        p++;                                     /* anything else: skip */
-    }
-    pl->xy = xy; pl->n = n;
-    return n >= 3;
-}
+int m3_loader_side(int glyph){ return m3g_side(g_reach, glyph); }
 static int polys(void){
     if(!g_poly_ok){
         g_poly_ok = -1;
-        for(int i = 0; i < NSHAPES; i++) if(!flatten(LOADER_PATHS[i], &g_poly[i])) return 0;
+        for(int i = 0; i < NSHAPES; i++) if(!flatten(LOADER_PATHS[i], &g_poly[i], &g_reach)) return 0;
         g_poly_ok = 1;
     }
     return g_poly_ok == 1;
@@ -168,16 +133,17 @@ static void loader_deleted(lv_event_t *e){
 
 lv_obj_t *m3_loader_create(lv_obj_t *parent, int small, int contained, lv_color_t fg, lv_color_t bg){
     if(!polys()) return NULL;
-    int box = small ? 20 : 48, glyph = small ? 18 : 38;
+    int box = small ? 20 : 48, glyph = small ? 18 : 38, side = m3_loader_side(glyph);
     loader_t *l = calloc(1, sizeof *l);
     if(!l) return NULL;
-    l->buf = lv_draw_buf_create(glyph + 2, glyph + 2, LV_COLOR_FORMAT_A8, LV_STRIDE_AUTO);
+    l->buf = lv_draw_buf_create(side, side, LV_COLOR_FORMAT_A8, LV_STRIDE_AUTO);
     if(!l->buf){ free(l); return NULL; }
     l->glyph = glyph; l->drawn = -1; l->drawn_shape = -1;
     lv_obj_t *o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
     lv_obj_set_size(o, box, box);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_OVERFLOW_VISIBLE);          /* the oval's tips reach past a small box when turned */
     if(contained){
         lv_obj_set_style_radius(o, box / 2, 0);
         lv_obj_set_style_bg_color(o, bg, 0);
@@ -194,4 +160,17 @@ lv_obj_t *m3_loader_create(lv_obj_t *parent, int small, int contained, lv_color_
     lv_obj_add_event_cb(l->img, loader_deleted, LV_EVENT_DELETE, NULL);
     if(screen_anim_on()) l->beat = lv_timer_create(beat_cb, 20, l);   /* the first turn after 20 ms, then the beat */
     return o;
+}
+
+/* LV_ALIGN_CENTER centres in the parent's content box, which its padding moves: the Now Playing play key is a glyph
+ * label whose top padding (17 px) centres the play icon, and the loader landed 8.5 px low and 2 px right in it. This
+ * centres the loader on the parent's whole box instead (its own border box, the key's visual centre). */
+void m3_loader_center(lv_obj_t *o){
+    lv_obj_t *p = o ? lv_obj_get_parent(o) : NULL;
+    if(!p) return;
+    lv_obj_update_layout(p);
+    int bw = lv_obj_get_style_border_width(p, LV_PART_MAIN);
+    lv_obj_set_align(o, LV_ALIGN_TOP_LEFT);
+    lv_obj_set_pos(o, m3g_center_offset(lv_obj_get_width(p), lv_obj_get_width(o), lv_obj_get_style_pad_left(p, LV_PART_MAIN), bw),
+                      m3g_center_offset(lv_obj_get_height(p), lv_obj_get_height(o), lv_obj_get_style_pad_top(p, LV_PART_MAIN), bw));
 }

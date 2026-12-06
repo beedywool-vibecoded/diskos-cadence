@@ -10,6 +10,7 @@ void screens_init(void);
 void screen_show(int which);
 /* Return to the nearest visit in history, or open normally if it is absent. */
 void screen_return_to(int which);
+void screen_show_from_drawer(int which);   /* the drawer closes onto it; it takes the drawer's place in the history */
 void screen_back(void);
 /* Home swipe: close every screen above Home at once (Library reopens at its top); 0 = refused or already Home */
 int  screen_home(void);
@@ -319,6 +320,8 @@ int  ui_pp_icon_playing(int real_playing);   /* returns the play/pause glyph sta
  * the theme's loader once it has taken 300 ms (then at least 500 ms). The log says "play: first audio X ms after the tap". */
 void ui_load_begin(const char *kind);
 void ui_load_cancel(const char *why);
+void ui_load_note_sent(void);    /* ui.c: the next / previous frame went out (the per-play split log) */
+void ui_load_note_cover(void);   /* ui.c: the new song's cover was asked for (the per-play split log) */
 int  ui_load_showing(void);       /* the play key shows the loader now */
 const char *ui_eq_name(int i);   /* EQ preset name for index 0..20 (drawer toast) */
 void ui_rescan_library(void);
@@ -427,6 +430,8 @@ void lyrics_poll(lv_timer_t *t);            /* apply a finished fetch (main thre
 void home_set_now_playing(const char *title, const char *artist, lv_color_t accent, bool playing);
 void home_set_receiver(const char *title, const char *artist, lv_color_t accent, bool playing);   /* the receiver owns the capsule */
 void home_release_receiver(void);   /* ... until this hands it back to main.c's local pushes */
+/* what Home's now-playing capsule shows (local song, Cast or a receiver): 1 = a song is loaded; title / artist copied */
+int  home_np_peek(char *title, int tcap, char *artist, int acap, int *playing);
 void home_set_art_src(const void *src);
 void home_set_backdrop(const char *src);   /* full-screen blurred album backdrop on Home */
 typedef void (*home_settings_click_cb_t)(void);
