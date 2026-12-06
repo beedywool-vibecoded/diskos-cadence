@@ -31,6 +31,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 /* ================================================================ colour */
 /* the kit's seeds (design.md, "Colour"), in its order */
@@ -293,7 +296,9 @@ static void row_draw(lv_event_t *e){
     row_fill(o, lv_event_get_layer(e), c);
 }
 static void linked_row(lv_obj_t *o){
-    if(is_linked(o)) return;
+    /* A recycled list row (rowpool / kit_row_recycle) comes back with its styles removed but its draw callback kept:
+     * its colour is styled again every time, or row_draw fills it with LVGL's default bg colour (white). */
+    int again = is_linked(o);
     int top = under_top_layer(o);
     lv_color_t bg = lv_obj_get_style_bg_color(o, LV_PART_MAIN);
     uint32_t rgb = lv_color_to_u32(bg) & 0xFFFFFFu;
@@ -307,6 +312,7 @@ static void linked_row(lv_obj_t *o){
     lv_obj_set_style_shadow_width(o, 0, 0);
     lv_obj_set_style_outline_width(o, 0, 0);
     lv_obj_set_style_radius(o, LINK_INNER, 0);
+    if(again){ lv_obj_invalidate(o); return; }
     lv_obj_add_event_cb(o, row_draw, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
     lv_obj_add_event_cb(o, row_draw, LV_EVENT_REFR_EXT_DRAW_SIZE, NULL);
     lv_obj_refresh_ext_draw_size(o);
@@ -342,6 +348,40 @@ static void dialog_button(lv_obj_t *o){
         children_text(o, C(s->primary), 1);
     }
     squish(o);
+}
+/* A screen's scrolling list ends on the glass, not on a straight line: the screens size their lists to stop above the
+ * round bottom bezel (and pad the end so the last row scrolls clear of it), which leaves a square cut across the
+ * circle. Here such a list runs on to the bottom of the screen, its end padding grown by as much, so rows slide under
+ * the round edge and the glass itself clips them. Only full-screen pages' own lists (a dialog keeps its panel's edge);
+ * idempotent (a list already reaching the bottom is left alone), so a restyle or the header fit can run again. */
+static void round_list(lv_obj_t *o){
+    if(lv_obj_check_type(o, &lv_label_class) || !lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE)) return;
+    if(!(lv_obj_get_scroll_dir(o) & LV_DIR_BOTTOM) || under_top_layer(o)) return;
+    lv_obj_t *p = lv_obj_get_parent(o);
+    if(!p || lv_obj_get_width(p) != 360 || lv_obj_get_height(p) != 360) return;
+    int32_t w = lv_obj_get_width(o), h = lv_obj_get_height(o);
+    if(w < 200 || h < 120 || lv_obj_get_style_height(o, 0) == LV_SIZE_CONTENT) return;
+    int32_t bottom = lv_obj_get_y(o) + lv_obj_get_style_translate_y(o, 0) + h;
+    if(bottom <= 240 || bottom >= 360) return;
+    /* nothing of the page's own below it (a button row under a list keeps the list's end) */
+    int32_t x1 = lv_obj_get_x(o), x2 = x1 + w;
+    for(uint32_t i = 0, n = lv_obj_get_child_count(p); i < n; i++){
+        lv_obj_t *c = lv_obj_get_child(p, (int32_t)i);
+        if(c == o || lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN) || lv_obj_has_flag(c, LV_OBJ_FLAG_FLOATING)) continue;
+        int32_t cy = lv_obj_get_y(c) + lv_obj_get_style_translate_y(c, 0), cx = lv_obj_get_x(c), cw = lv_obj_get_width(c);
+        if(cw >= 340 || lv_obj_get_height(c) >= 340) continue;          /* a full-screen layer, not part of the page */
+        if(cw <= 64 && lv_obj_get_height(c) <= 16 && !lv_obj_get_event_count(c)) continue;   /* page dots */
+        if(cy >= bottom - 4 && cy < 360 && cx < x2 && cx + cw > x1) return;
+    }
+    int32_t extra = 360 - bottom;
+    lv_obj_set_height(o, h + extra);
+    lv_obj_set_style_pad_bottom(o, lv_obj_get_style_pad_bottom(o, 0) + extra, 0);
+}
+/* after every styling pass (before each redraw): the visible page's lists, also when a screen sized one again */
+static void m3e_pass_end(void){
+    lv_obj_t *root = screen_get_root(screen_current());
+    if(!root) return;
+    for(uint32_t i = 0, n = lv_obj_get_child_count(root); i < n; i++) round_list(lv_obj_get_child(root, (int32_t)i));
 }
 static void m3e_style(lv_obj_t *o, kit_role_t r){
     const m3_scheme_t *s = S();
@@ -398,6 +438,20 @@ static void m3e_style(lv_obj_t *o, kit_role_t r){
         lv_obj_set_style_border_width(o, 0, 0);
         lv_obj_set_style_shadow_width(o, 0, 0);
         lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+        /* a key of a full-screen picker drawn over a translucent veil (the Library's A-Z jump): the veil becomes the
+         * surface, each key a container pill on it */
+        static lv_obj_t *veil;
+        if(p && !under_top_layer(o) && lv_obj_get_width(p) == 360 && lv_obj_get_height(p) == 360 && lv_obj_get_parent(p)
+           && lv_obj_get_style_bg_opa(p, 0) > LV_OPA_10 && (p == veil || lv_obj_get_style_bg_opa(p, 0) < LV_OPA_COVER)
+           && lv_obj_get_width(o) <= 64 && lv_obj_get_height(o) <= 64){
+            if(p != veil) track(&veil, p);
+            lv_obj_set_style_bg_color(p, C(s->surface), 0);
+            lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+            fill_button(o, s->sch, s->on_surface);
+            squish(o);
+            break;
+        }
         if(lv_obj_get_style_bg_opa(o, 0) > LV_OPA_10){
             lv_color_t bg = lv_obj_get_style_bg_color(o, 0);
             uint32_t b = lv_color_to_u32(bg) & 0xFFFFFFu;
@@ -1057,12 +1111,7 @@ static void np_paint(void){
         lv_obj_set_style_bg_color(side[i], pressed(s->secc, s->on_secc), LV_STATE_PRESSED);
         lv_obj_set_style_text_color(side[i], C(s->on_secc), 0);
     }
-    if(g_np_ring){
-        lv_obj_set_style_arc_color(g_np_ring, C(s->outline_v), LV_PART_MAIN);
-        lv_obj_set_style_arc_color(g_np_ring, C(s->primary), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_color(g_np_ring, C(s->primary), LV_PART_KNOB);
-        lv_obj_set_style_border_color(g_np_ring, C(s->surface), LV_PART_KNOB);
-    }
+    if(g_np_ring) lv_obj_invalidate(g_np_ring);                              /* ring_draw paints from the scheme */
     if(s->surface != g_bd_surface || s->pc != g_bd_pc) g_bd_dirty = 1;
 }
 /* a chip at its place on the arc at the top; deg = degrees off the top, clockwise */
@@ -1116,6 +1165,66 @@ static void m3e_np_mode(lv_obj_t *icon, lv_obj_t *one, int wm){
     if(one) lv_obj_add_flag(one, LV_OBJ_FLAG_HIDDEN);
     if(lv_obj_get_parent(icon) && lv_obj_get_style_text_font(icon, 0) == &diskos_m3e_icon_20) ui_glyph_center_ink(icon);
 }
+/* ---- the seek ring: the kit's slider (M3Slider: a thick track with round ends, the active part in primary, the rest
+ * in secondary container, a 4 px pill handle with a gap either side) bent round the bezel. The track is RING_W thick
+ * with round caps; the handle is a radial pill standing across it; each part stops RING_GAP px short of the handle.
+ * A position change repaints two small boxes (the handle's old and new place, with their gaps and caps); lv_arc's
+ * own value change adds the strip between them. ---- */
+#define RING_W      10                  /* the track */
+#define RING_GAP    3                   /* between the handle and each part's round end */
+#define RING_HW     4                   /* the handle's width ... */
+#define RING_HL     24                  /* ... and length, across the track */
+#define RING_SWEEP  286                 /* ui.c ARC_SWEEP / ARC_ROT: the sweep and where it starts */
+#define RING_ROT    127
+static int g_ring_shown = -1;           /* the value the handle was last drawn at */
+static double ring_mid(void){ return NP_RING_D / 2.0 - RING_W / 2.0; }
+static double ring_angle(int v){ return RING_ROT + RING_SWEEP * (double)LV_CLAMP(0, v, 1000) / 1000.0; }
+static void ring_box(int v, lv_area_t *a){   /* the screen box the handle, its gaps and the nearby caps cover */
+    double r = ring_mid(), t = ring_angle(v) * M_PI / 180.0;
+    int cx = NP_W / 2 + (int)lround(r * cos(t)), cy = NP_W / 2 + (int)lround(r * sin(t));
+    int h = RING_HL / 2 + RING_GAP + RING_W + 4;
+    a->x1 = cx - h; a->x2 = cx + h; a->y1 = cy - h; a->y2 = cy + h;
+}
+static void ring_arc(lv_layer_t *layer, uint32_t col, double a0, double a1){
+    if(a1 - a0 < 0.5) return;
+    lv_draw_arc_dsc_t d; lv_draw_arc_dsc_init(&d);
+    d.color = C(col); d.width = RING_W; d.rounded = 1; d.opa = LV_OPA_COVER;
+    d.center.x = NP_W / 2; d.center.y = NP_W / 2;
+    d.radius = NP_RING_D / 2;
+    d.start_angle = (lv_value_precise_t)a0; d.end_angle = (lv_value_precise_t)a1;
+    lv_draw_arc(layer, &d);
+}
+static void ring_draw(lv_event_t *e){
+    lv_obj_t *o = lv_event_get_target(e);
+    if(lv_event_get_code(e) == LV_EVENT_REFR_EXT_DRAW_SIZE){ lv_event_set_ext_draw_size(e, RING_HL / 2 + 4); return; }
+    if(lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return;
+    const m3_scheme_t *s = S();
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t c; lv_obj_get_coords(o, &c);
+    int v = lv_arc_get_value(o);
+    double r = ring_mid(), at = ring_angle(v);
+    /* the angle a part's round end must stop at: the handle's half width, the gap, the cap's radius */
+    double off = (RING_HW / 2.0 + RING_GAP + RING_W / 2.0) / r * 180.0 / M_PI;
+    double cap = (RING_W / 2.0) / r * 180.0 / M_PI;          /* a part's angles are its straight run, caps outside */
+    ring_arc(layer, s->primary, RING_ROT + cap, at - off);
+    ring_arc(layer, s->secc, at + off, RING_ROT + RING_SWEEP - cap);
+    /* the handle: a pill across the track, pointing at the centre */
+    double t = at * M_PI / 180.0, ct = cos(t), st = sin(t);
+    lv_draw_line_dsc_t l; lv_draw_line_dsc_init(&l);
+    l.color = C(s->primary); l.width = RING_HW; l.round_start = 1; l.round_end = 1; l.opa = LV_OPA_COVER;
+    double r0 = r - RING_HL / 2.0 + RING_HW / 2.0, r1 = r + RING_HL / 2.0 - RING_HW / 2.0;
+    int ox = (c.x1 + c.x2 + 1) / 2, oy = (c.y1 + c.y2 + 1) / 2;
+    l.p1.x = (lv_value_precise_t)(ox + r0 * ct); l.p1.y = (lv_value_precise_t)(oy + r0 * st);
+    l.p2.x = (lv_value_precise_t)(ox + r1 * ct); l.p2.y = (lv_value_precise_t)(oy + r1 * st);
+    lv_draw_line(layer, &l);
+    g_ring_shown = v;
+}
+static void m3e_np_progress(int v){
+    if(!g_np_ring) return;
+    lv_area_t a;
+    if(g_ring_shown >= 0 && g_ring_shown != v){ ring_box(g_ring_shown, &a); lv_obj_invalidate_area(g_np_ring, &a); }
+    ring_box(v, &a); lv_obj_invalidate_area(g_np_ring, &a);
+}
 static void co_btn_cb(lv_event_t *e);
 static void m3e_np(const np_parts_t *p){
     const m3_scheme_t *s = S();
@@ -1150,18 +1259,23 @@ static void m3e_np(const np_parts_t *p){
     /* the old round cover is not shown (DECORATIVE): the backdrop is the cover */
     lv_obj_add_flag(p->cover, LV_OBJ_FLAG_HIDDEN);
     kit_keep(p->cover);
-    /* the seek ring at the bezel: an 8 px track, a round handle with a surface rim */
+    /* the seek ring at the bezel, the kit's slider bent round it (ring_draw): lv_arc keeps the value and the angles,
+     * its own parts are not drawn */
     lv_obj_t *ring = p->ring;
     lv_obj_set_size(ring, NP_RING_D, NP_RING_D);
     lv_obj_center(ring);
-    lv_obj_set_style_arc_width(ring, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(ring, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(ring, 1, LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(ring, 1, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(ring, 4, LV_PART_KNOB);
-    lv_obj_set_style_border_width(ring, 3, LV_PART_KNOB);
-    lv_obj_set_style_border_opa(ring, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_arc_width(ring, RING_W, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ring, RING_W, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_border_width(ring, 0, LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(ring, 0, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(ring, 0, LV_PART_KNOB);
+    lv_obj_add_event_cb(ring, ring_draw, LV_EVENT_DRAW_MAIN_END, NULL);
+    lv_obj_add_event_cb(ring, ring_draw, LV_EVENT_REFR_EXT_DRAW_SIZE, NULL);
+    lv_obj_refresh_ext_draw_size(ring);
+    g_ring_shown = -1;
     kit_keep(ring);
     track(&g_np_ring, ring);
     /* the chips: play order, favourite (or the book's sleep timer, in the same place), Beam, Cover only */
@@ -1283,6 +1397,133 @@ static void m3e_cover(lv_obj_t *cover, lv_obj_t *note, int show, int loading){
     lv_obj_set_style_text_font(note, &diskos_m3e_icon_28, 0);
     lv_obj_set_style_text_color(note, C(s->on_sv), 0);
     if(show){ lv_obj_center(note); ui_glyph_center_ink(note); }
+}
+
+/* ================================================================ the Library's album header */
+/* An album's song list leaves its title to the header line (one line, scrolling when long: title_one_line) and opens
+ * with one compact block beside the cover, so the tracks start in the first screenful: the cover at 96 px (or a
+ * primary-container tile with the album symbol), the artist on one scrolling line, the song count, and the three
+ * actions as icon buttons (Play All filled primary, Shuffle and Add to playlist tonal). The block is 104 px tall,
+ * against Default's 196 px cover card plus two 56 px button rows. */
+#define AH_H     104
+#define AH_COVER 96
+#define AH_X     136                    /* the text column, list-local (the list sits at x 30) */
+static lv_obj_t *ah_button(lv_obj_t *r, int x, const char *glyph, int filled, lv_event_cb_t cb, const char *action){
+    const m3_scheme_t *s = S();
+    lv_obj_t *b = lv_button_create(r);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 44, 44);
+    lv_obj_set_pos(b, x, 54);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_ext_click_area(b, 2);
+    if(filled) fill_button(b, s->primary, s->on_primary); else fill_button(b, s->secc, s->on_secc);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, glyph);
+    lv_obj_set_style_text_font(l, &diskos_m3e_icon_24, 0);
+    lv_obj_set_style_text_color(l, C(filled ? s->on_primary : s->on_secc), 0);
+    lv_obj_center(l);
+    ui_glyph_center_ink(l);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    ui_on(b, cb, LV_EVENT_CLICKED, NULL, action, UI_CORE);
+    squish(b);
+    kit_keep(b); kit_keep(l);
+    return b;
+}
+/* the cached cover (a 148 px 24-bit BMP, artcache) read once and box-filtered to 96 px into an opaque buffer: LVGL's
+ * BMP decoder reads line by line and cannot scale, and a plain copy is the cheapest thing to scroll */
+static uint32_t g_ah_px[AH_COVER * AH_COVER];
+static lv_image_dsc_t g_ah_dsc;
+static int ah_cover_load(const char *src){
+    const char *path = (src[0] && src[1] == ':') ? src + 2 : src;
+    FILE *f = fopen(path, "rb");
+    if(!f) return 0;
+    uint8_t h[54];
+    int ok = fread(h, 1, 54, f) == 54 && h[0] == 'B' && h[1] == 'M';
+    uint32_t off = h[10] | h[11] << 8 | h[12] << 16 | (uint32_t)h[13] << 24;
+    int w = h[18] | h[19] << 8, ht = (int16_t)(h[22] | h[23] << 8), bpp = h[28] | h[29] << 8;
+    int down = ht > 0; if(ht < 0) ht = -ht;
+    ok = ok && w >= AH_COVER && w <= 512 && ht >= AH_COVER && ht <= 512 && bpp == 24 && fseek(f, off, SEEK_SET) == 0;
+    int stride = (w * 3 + 3) & ~3;
+    uint8_t *img = ok ? malloc((size_t)stride * ht) : NULL;
+    ok = img && fread(img, 1, (size_t)stride * ht, f) == (size_t)stride * ht;
+    fclose(f);
+    if(ok){
+        for(int y = 0; y < AH_COVER; y++){
+            int y0 = y * ht / AH_COVER, y1 = (y + 1) * ht / AH_COVER; if(y1 <= y0) y1 = y0 + 1;
+            for(int x = 0; x < AH_COVER; x++){
+                int x0 = x * w / AH_COVER, x1 = (x + 1) * w / AH_COVER; if(x1 <= x0) x1 = x0 + 1;
+                uint32_t sb = 0, sg = 0, sr = 0, n = 0;
+                for(int yy = y0; yy < y1; yy++){
+                    const uint8_t *row = img + (size_t)(down ? ht - 1 - yy : yy) * stride;
+                    for(int xx = x0; xx < x1; xx++){ sb += row[xx * 3]; sg += row[xx * 3 + 1]; sr += row[xx * 3 + 2]; n++; }
+                }
+                g_ah_px[y * AH_COVER + x] = 0xFF000000u | (sr / n) << 16 | (sg / n) << 8 | (sb / n);
+            }
+        }
+        memset(&g_ah_dsc, 0, sizeof g_ah_dsc);
+        g_ah_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        g_ah_dsc.header.cf = LV_COLOR_FORMAT_XRGB8888;
+        g_ah_dsc.header.w = g_ah_dsc.header.h = AH_COVER;
+        g_ah_dsc.header.stride = AH_COVER * 4;
+        g_ah_dsc.data = (const uint8_t *)g_ah_px;
+        g_ah_dsc.data_size = sizeof g_ah_px;
+        lv_image_cache_drop(&g_ah_dsc);
+    }
+    free(img);
+    return ok;
+}
+static lv_obj_t *m3e_album_header(lv_obj_t *list, const kit_album_t *a){
+    const m3_scheme_t *s = S();
+    lv_obj_t *r = lv_obj_create(list);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, 286, AH_H);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    kit_keep(r);
+    /* the cover: the cached 148 px picture shown at 96 px (one scaled blit while the list moves), else the tile */
+    lv_obj_t *tile = lv_obj_create(r);
+    lv_obj_remove_style_all(tile);
+    lv_obj_set_size(tile, AH_COVER, AH_COVER);
+    lv_obj_set_pos(tile, AH_X - 12 - AH_COVER, 4);
+    lv_obj_set_style_radius(tile, 16, 0);
+    lv_obj_set_style_clip_corner(tile, 1, 0);
+    lv_obj_set_style_bg_color(tile, C(s->pc), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    kit_keep(tile);
+    if(a->cover && a->cover[0] && ah_cover_load(a->cover)){
+        lv_obj_t *img = lv_image_create(tile);
+        lv_image_set_src(img, &g_ah_dsc);
+        lv_obj_set_pos(img, 0, 0);
+        kit_isolate(img);
+    } else {
+        lv_obj_t *g = lv_label_create(tile);
+        lv_label_set_text(g, "\xEE\x80\x99");                              /* U+E019 album */
+        lv_obj_set_style_text_font(g, &diskos_m3e_icon_28, 0);
+        lv_obj_set_style_text_color(g, C(s->on_pc), 0);
+        lv_obj_center(g);
+        ui_glyph_center_ink(g);
+        kit_keep(g);
+    }
+    /* the artist (one line, scrolling when long) and the count */
+    lv_obj_t *ar = lv_label_create(r);
+    lv_label_set_long_mode(ar, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_width(ar, 146);
+    lv_label_set_text(ar, a->artist ? a->artist : "");
+    lv_obj_set_style_text_font(ar, &diskos_m3e_ui_16, 0);
+    lv_obj_set_style_text_color(ar, C(s->on_surface), 0);
+    lv_obj_set_pos(ar, AH_X, 6);
+    kit_keep(ar);
+    lv_obj_t *n = lv_label_create(r);
+    char b[48]; lv_snprintf(b, sizeof b, a->songs == 1 ? tr("1 song") : "%d %s", a->songs, tr("songs"));
+    lv_label_set_text(n, b);
+    lv_obj_set_style_text_font(n, &diskos_m3e_ui_14, 0);
+    lv_obj_set_style_text_color(n, C(s->on_sv), 0);
+    lv_obj_set_pos(n, AH_X, 29);
+    kit_keep(n);
+    ah_button(r, AH_X, "\xEF\x81\x8B", 1, a->play, "library.play_all");          /* F04B play_arrow (filled) */
+    ah_button(r, AH_X + 50, "\xEE\x81\x83", 0, a->shuffle, "library.shuffle");  /* U+E043 shuffle */
+    ah_button(r, AH_X + 100, "\xEE\x80\xBB", 0, a->playlist, "library.add_playlist");   /* U+E03B playlist_add */
+    return r;
 }
 
 /* ================================================================ Quick Settings */
@@ -1586,5 +1827,6 @@ const theme_kit_t theme_kit_m3e = {
     .nowplaying = m3e_np, .np_state = m3e_np_state, .np_cover_state = m3e_cover, .qs_tile = m3e_qs_tile,
     .accent = m3e_accent, .toggle = m3e_toggle, .toast = m3e_toast,
     .np_cover_hit = m3e_np_cover_hit, .accent_picker = m3e_accent_picker, .keep_sharp_cover = m3e_keep_sharp,
-    .np_mode = m3e_np_mode,
+    .np_mode = m3e_np_mode, .album_header = m3e_album_header, .title_one_line = 1,
+    .np_progress = m3e_np_progress, .pass_end = m3e_pass_end,
 };

@@ -73,6 +73,12 @@ typedef struct {
     lv_obj_t *root, *status, *clock, *date, *weather, *search, *library, *hint, *np, *np_thumb, *np_art, *np_glyph,
              *np_title, *np_artist, *pp, *pp_label;
 } home_parts_t;
+/* an album's song list: what a theme's own album header shows (cover: an image source, "" = none) and does */
+typedef struct {
+    const char *album, *artist, *cover;
+    int songs;
+    lv_event_cb_t play, shuffle, playlist;   /* Play All, Shuffle, add these songs to a playlist (LV_EVENT_CLICKED) */
+} kit_album_t;
 
 /* AirPlay receiving (ui.c) hides the local Now Playing and shows its own composition: no seek, no play-order, favourite,
  * bookmark or queue (ui_receiver_active() describes source ownership, including entry/recovery). A theme without a
@@ -181,6 +187,11 @@ typedef struct theme_kit {
     int  (*keep_sharp_cover)(void);           /* 1 = the theme shows the sharp 360 px cover now (saver.c keeps it) */
     void (*np_mode)(lv_obj_t *icon, lv_obj_t *one, int wm);   /* the play order changed (work_mode 0..4, ui.c
                                                * mode_refresh, after its own glyph, colour and "1"): a theme's own icon */
+    lv_obj_t *(*album_header)(lv_obj_t *list, const kit_album_t *a);   /* an album's song list: the theme builds the
+                                               * whole header (cover, artist, actions) as the list's first child and
+                                               * returns it (NULL = Default's cover, Play All / Shuffle and Playlist rows) */
+    int  title_one_line;                      /* 1 = a page title too long for its line scrolls on it (ui_headers_fit)
+                                               * instead of wrapping onto a lower, second line */
 } theme_kit_t;
 
 const theme_kit_t *theme_kit(void);          /* the active theme's kit, entries already resolved (never NULL) */

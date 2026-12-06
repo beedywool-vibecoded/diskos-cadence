@@ -640,6 +640,20 @@ static void hdr_btn(lv_obj_t *row, int x, const char *txt, lv_event_cb_t cb){
 /* Album detail header: the album cover on top (from the art cache) with the artist beneath it, shown
  * above the Play All / Shuffle row for an album drill - from EITHER the list view or the cover flow. */
 static int g_hdr_cover_ctr;
+/* Resolve the album's cached 148px cover (first track that has one) into a ROTATING /tmp file so
+ * LVGL's image cache can't serve a previous album's bitmap for a reused filename. "" = none. */
+static void album_cover_src(const char *album, char *src, size_t cap){
+    src[0] = 0;
+    int ids[6]; int n = mdb_album_track_ids(album, ids, 6);
+    for(int i=0;i<n;i++){
+        char track[TRACK_PATH_MAX]; track[0]=0;
+        char tmp[48]; snprintf(tmp, sizeof tmp, "/tmp/album_hdr%d.bmp", g_hdr_cover_ctr & 3);
+        if(mdb_song_path(ids[i], track, sizeof track)>0 && track[0] && artcache_get_cover(track, tmp)==0){
+            snprintf(src, cap, "A:%s", tmp); g_hdr_cover_ctr++;
+            break;
+        }
+    }
+}
 static void add_album_cover_header(const char *album, const char *artist){
     lv_obj_t *r = lv_obj_create(g_list);
     lv_obj_remove_style_all(r);
@@ -651,18 +665,7 @@ static void add_album_cover_header(const char *album, const char *artist){
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     const int CX = 7;   /* the list sits at x30/w286 (centre 173); +7 puts TOP_MID content at screen-centre 180 */
 
-    /* Resolve the album's cached 148px cover (first track that has one) into a ROTATING /tmp file so
-     * LVGL's image cache can't serve a previous album's bitmap for a reused filename. */
-    char src[64]; src[0] = 0;
-    int ids[6]; int n = mdb_album_track_ids(album, ids, 6);
-    for(int i=0;i<n;i++){
-        char track[TRACK_PATH_MAX]; track[0]=0;
-        char tmp[48]; snprintf(tmp, sizeof tmp, "/tmp/album_hdr%d.bmp", g_hdr_cover_ctr & 3);
-        if(mdb_song_path(ids[i], track, sizeof track)>0 && track[0] && artcache_get_cover(track, tmp)==0){
-            snprintf(src, sizeof src, "A:%s", tmp); g_hdr_cover_ctr++;
-            break;
-        }
-    }
+    char src[64]; album_cover_src(album, src, sizeof src);
     if(src[0]){
         lv_obj_t *img = lv_image_create(r);
         lv_image_set_src(img, src);                         /* native 148x148 BMP (no scale/rotate: SW renderer) */
@@ -829,9 +832,21 @@ static void library_reload_read(void){
         else { n=mdb_song_count(); if(n>cap) n=cap; for(int i=0;i<n;i++) g_buf[i]=mdb_song(i); }
         if(n<=0){ empty_scan(tr("No songs found")); return; }
         int is_album = (g_view==VIEW_GROUP && (g_drill_kind==1 || g_scope_lvl==2));
-        if(is_album) add_album_cover_header(g_scope_lvl==2 && g_drill_kind!=1 ? g_scope_album : g_drill, n>0 ? g_buf[0]->artist : NULL);  /* album drill: cover on top */
-        add_play_header(is_album);                                       /* centre the pair under the album cover */
-        if(g_view==VIEW_GROUP) add_plist_row(is_album);                  /* album / artist / genre: add these songs to a playlist */
+        const char *album_name = g_scope_lvl==2 && g_drill_kind!=1 ? g_scope_album : g_drill;
+        lv_obj_t *kit_hdr = NULL;
+        if(is_album && theme_kit()->album_header){                        /* the theme's own album header (one block) */
+            char src[64]; album_cover_src(album_name, src, sizeof src);
+            const char *artist = n>0 ? g_buf[0]->artist : NULL;
+            kit_album_t ka = { album_name, mdb_artist_missing(artist) ? "Unknown artist" : artist, src, n,
+                               play_all_cb, shuffle_all_cb, add_plist_cb };
+            kit_hdr = theme_kit()->album_header(g_list, &ka);
+            if(kit_hdr){ lv_obj_update_layout(kit_hdr); g_hdr_extra_px = lv_obj_get_height(kit_hdr) + 4; }
+        }
+        if(!kit_hdr){
+            if(is_album) add_album_cover_header(album_name, n>0 ? g_buf[0]->artist : NULL);  /* album drill: cover on top */
+            add_play_header(is_album);                                       /* centre the pair under the album cover */
+            if(g_view==VIEW_GROUP) add_plist_row(is_album);                  /* album / artist / genre: add these songs to a playlist */
+        }
         for(int i=0;i<n;i++) g_first[i]=first_letter(g_buf[i]->title);
         g_count=n; fill_start(n);
         if(g_view==VIEW_SONGS) az_show(1);

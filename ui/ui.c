@@ -917,7 +917,15 @@ void ui_headers_fit(lv_obj_t *root){
     }
     lv_point_t single;
     indic_text_get_size(&single, text, font, ls, line_gap, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    if(single.y > lh || single.x > room - 2 * pad){
+    /* A kit with one-line titles (theme_kit_t.title_one_line): a title too long for the space beside Back stays on the
+     * header line and scrolls, from Back to the glass's edge, instead of wrapping lower and pushing the page down. */
+    int scroll_x = 0, scroll_w = 0;
+    if(theme_kit()->title_one_line && !rtl_header && !cap && (single.y > lh || single.x > room - 2 * pad)){
+        int left = (!edge && back) ? lv_obj_get_x(back) + lv_obj_get_width(back) + 4 : 180 - ui_round_width(top + lh / 2, 16) / 2;
+        int right = 180 + ui_round_width(top + lh / 2, 16) / 2;
+        if(right - left > 60){ scroll_x = left; scroll_w = right - left; }
+    }
+    if(!scroll_w && (single.y > lh || single.x > room - 2 * pad)){
         /* Search the wider chord before omitting any library-name suffix. */
         top = edge ? 48 : 76;
         for(; top <= 84; top += 2){
@@ -938,9 +946,10 @@ void ui_headers_fit(lv_obj_t *root){
     if(lv_obj_get_style_align(t, 0) != (LV_ALIGN_TOP_LEFT)) lv_obj_set_style_align(t, LV_ALIGN_TOP_LEFT, 0);
     if(lv_obj_get_style_text_font(t, 0) != (font)) lv_obj_set_style_text_font(t, font, 0);
     if(lv_obj_get_style_text_line_space(t, 0) != (line_gap)) lv_obj_set_style_text_line_space(t, line_gap, 0);
-    if(lv_obj_get_style_text_align(t, 0) != (LV_TEXT_ALIGN_CENTER)) lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    lv_text_align_t talign = scroll_w ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER;
+    if(lv_obj_get_style_text_align(t, 0) != talign) lv_obj_set_style_text_align(t, talign, 0);
     if(lv_obj_get_style_max_width(t, 0) != (LV_COORD_MAX)) lv_obj_set_style_max_width(t, LV_COORD_MAX, 0);
-    lv_label_long_mode_t header_mode = rtl_header ? LV_LABEL_LONG_DOT : LV_LABEL_LONG_WRAP;
+    lv_label_long_mode_t header_mode = rtl_header ? LV_LABEL_LONG_DOT : scroll_w ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_WRAP;
     if(lv_label_get_long_mode(t) != header_mode) lv_label_set_long_mode(t,header_mode);
     int headroom = theme_trait(THEME_TRAIT_DOT_TITLES) ? 6 : 0;
     if(lv_obj_get_style_pad_top(t, 0) != (cap ? top : headroom)) lv_obj_set_style_pad_top(t, cap ? top : headroom, 0);
@@ -950,6 +959,9 @@ void ui_headers_fit(lv_obj_t *root){
         if(lv_obj_get_style_pad_left(t, 0) != (360 - room) / 2 + pad ||
            lv_obj_get_style_pad_right(t, 0) != (360 - room) / 2 + pad) lv_obj_set_style_pad_hor(t, (360 - room) / 2 + pad, 0);
         lv_obj_set_pos(t, 0, 0); lv_obj_set_size(t, 360, LV_SIZE_CONTENT);
+    } else if(scroll_w){
+        lv_obj_set_pos(t, scroll_x, top - headroom);
+        lv_obj_set_size(t, scroll_w, lh + headroom + 3);
     } else {
         lv_obj_set_pos(t, 180 - room / 2, top - headroom);
         lv_obj_set_size(t, room, LV_SIZE_CONTENT);
