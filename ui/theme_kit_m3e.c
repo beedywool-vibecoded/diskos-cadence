@@ -19,6 +19,7 @@
  * Seek handling, actions and the CORE/REACHABLE controls stay in ui.c / home.c / main.c: this file moves and paints. */
 #include "theme.h"
 #include "theme_kit.h"
+#include "rowpool.h"
 #include "theme_fonts.h"
 #include "screens.h"
 #include "config.h"
@@ -34,6 +35,26 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/* The kit's text faces are Latin-only subsets of Google Sans Flex: every one the kit sets directly goes through txt(),
+ * a copy chained to the same international/CJK fallback the font roles have (Montserrat/Noto for accents and Cyrillic,
+ * the stock Source Han Sans TTC at the face's size for Japanese, Chinese and Korean, then the built-in CJK subset;
+ * Indic, Hebrew and Arabic shaped by indic.c). Without it a Japanese title showed as boxes. */
+static const lv_font_t *txt(const lv_font_t *raw){
+    static const struct { const lv_font_t *raw; uint8_t px; } FACES[] = {
+        { &diskos_m3e_ui_12, 12 }, { &diskos_m3e_ui_14, 14 }, { &diskos_m3e_ui_16, 16 }, { &diskos_m3e_ui_18, 18 },
+        { &diskos_m3e_ui_20, 20 }, { &diskos_m3e_ui_24, 24 }, { &diskos_m3e_title_22, 22 }, { &diskos_m3e_title_28, 28 },
+        { &diskos_m3e_btn_14, 14 }, { &diskos_m3e_btn_16, 16 } };
+    static lv_font_t tf[sizeof FACES / sizeof FACES[0]], ft[sizeof FACES / sizeof FACES[0]];
+    for(unsigned i = 0; i < sizeof FACES / sizeof FACES[0]; i++)
+        if(FACES[i].raw == raw){
+            if(!tf[i].get_glyph_dsc) theme_face_chain(raw, FACES[i].px, &tf[i], &ft[i]);
+            return &tf[i];
+        }
+    return raw;
+}
+#define TXT(name) txt(&diskos_m3e_##name)
+static int is_face(const lv_font_t *f, const lv_font_t *raw){ return f && (f == raw || f == txt(raw)); }
 
 /* ================================================================ colour */
 /* the kit's seeds (design.md, "Colour"), in its order */
@@ -216,8 +237,8 @@ static void glyph_box(lv_obj_t *l, const lv_font_t *f, int size){
 /* the faces the kit uses for button text: 600 */
 static void button_face(lv_obj_t *l){
     const lv_font_t *f = lv_obj_get_style_text_font(l, 0);
-    if(f == &diskos_m3e_ui_14 || f == &diskos_m3e_ui_12) lv_obj_set_style_text_font(l, &diskos_m3e_btn_14, 0);
-    else if(f == &diskos_m3e_ui_16 || f == &diskos_m3e_ui_18) lv_obj_set_style_text_font(l, &diskos_m3e_btn_16, 0);
+    if(is_face(f, &diskos_m3e_ui_14) || is_face(f, &diskos_m3e_ui_12)) lv_obj_set_style_text_font(l, TXT(btn_14), 0);
+    else if(is_face(f, &diskos_m3e_ui_16) || is_face(f, &diskos_m3e_ui_18)) lv_obj_set_style_text_font(l, TXT(btn_16), 0);
 }
 static void children_text(lv_obj_t *o, lv_color_t c, int face){
     uint32_t n = lv_obj_get_child_count(o);
@@ -246,22 +267,29 @@ static int is_linked(lv_obj_t *o){
     }
     return 0;
 }
-/* the gap to the neighbouring linked row above (dir -1) or below (+1); -1 = none (the group ends) */
+/* the gap to the neighbouring linked row above (dir -1) or below (+1); -1 = none (the group ends).
+ * By place, not by child order: a pooled list (rowpool.c) reuses its rows in any order, and a list's own rows (an
+ * album's "All Songs", the header) come before the pool's. A pooled row knows its neighbours from its index: it has one
+ * above unless it is the first and one below unless it is the last of the whole list, bound or not (rows are bound a
+ * window at a time, so the real ends get the 20 px corners and no row in between ever does). */
 static int link_gap(lv_obj_t *o, int dir){
     lv_obj_t *p = lv_obj_get_parent(o);
     if(!p) return -1;
-    int32_t i = lv_obj_get_index(o) + dir, n = (int32_t)lv_obj_get_child_count(p);
-    lv_obj_t *nb = NULL;
-    for(; i >= 0 && i < n; i += dir){
-        nb = lv_obj_get_child(p, i);
-        if(!lv_obj_has_flag(nb, LV_OBJ_FLAG_HIDDEN)) break;
-        nb = NULL;
+    row_slot_t *slot = row_pool_slot(o);
+    int idx = slot ? row_slot_index(slot) : -1;
+    if(idx >= 0 && ((dir > 0 && idx < slot->pool->count - 1) || (dir < 0 && idx > 0)))
+        return slot->pool->pitch - slot->pool->height;
+    lv_area_t a; lv_obj_get_coords(o, &a);
+    int best = -1;
+    for(uint32_t i = 0, n = lv_obj_get_child_count(p); i < n; i++){
+        lv_obj_t *nb = lv_obj_get_child(p, (int32_t)i);
+        if(nb == o || !is_linked(nb)) continue;
+        lv_area_t b; lv_obj_get_coords(nb, &b);
+        if(a.x1 != b.x1 || a.x2 != b.x2) continue;
+        int gap = dir < 0 ? a.y1 - b.y2 - 1 : b.y1 - a.y2 - 1;
+        if(gap >= 0 && gap <= 16 && (best < 0 || gap < best)) best = gap;
     }
-    if(!is_linked(nb)) return -1;
-    lv_area_t a, b; lv_obj_get_coords(o, &a); lv_obj_get_coords(nb, &b);
-    if(a.x1 != b.x1 || a.x2 != b.x2) return -1;
-    int gap = dir < 0 ? a.y1 - b.y2 - 1 : b.y1 - a.y2 - 1;
-    return (gap >= 0 && gap <= 16) ? gap : -1;
+    return best;
 }
 static void row_fill(lv_obj_t *o, lv_layer_t *layer, lv_color_t c){
     lv_area_t a; lv_obj_get_coords(o, &a);
@@ -349,6 +377,23 @@ static void dialog_button(lv_obj_t *o){
     }
     squish(o);
 }
+/* the lists round_list grew: each one's own end padding and the padding set here */
+typedef struct { lv_obj_t *obj; int32_t base, applied; } round_pad_t;
+static round_pad_t g_round_pad[16];
+static void round_pad_gone(lv_event_t *e){
+    lv_obj_t *o = lv_event_get_target_obj(e);
+    for(unsigned i = 0; i < sizeof g_round_pad / sizeof g_round_pad[0]; i++)
+        if(g_round_pad[i].obj == o) g_round_pad[i].obj = NULL;
+}
+static round_pad_t *round_pad_find(lv_obj_t *o){   /* o's entry, a new one, else NULL (table full: leave o alone) */
+    round_pad_t *free_e = NULL;
+    for(unsigned i = 0; i < sizeof g_round_pad / sizeof g_round_pad[0]; i++){
+        if(g_round_pad[i].obj == o) return &g_round_pad[i];
+        if(!g_round_pad[i].obj && !free_e) free_e = &g_round_pad[i];
+    }
+    if(free_e){ free_e->obj = NULL; lv_obj_add_event_cb(o, round_pad_gone, LV_EVENT_DELETE, NULL); }
+    return free_e;
+}
 /* A screen's scrolling list ends on the glass, not on a straight line: the screens size their lists to stop above the
  * round bottom bezel (and pad the end so the last row scrolls clear of it), which leaves a square cut across the
  * circle. Here such a list runs on to the bottom of the screen, its end padding grown by as much, so rows slide under
@@ -373,9 +418,18 @@ static void round_list(lv_obj_t *o){
         if(cw <= 64 && lv_obj_get_height(c) <= 16 && !lv_obj_get_event_count(c)) continue;   /* page dots */
         if(cy >= bottom - 4 && cy < 360 && cx < x2 && cx + cw > x1) return;
     }
-    int32_t extra = 360 - bottom;
+    /* absolute, never added on top of itself: the end padding is the screen's own (remembered the first time, and
+     * again whenever the screen sets a new one) plus the extra height. A list whose height the screen's layout holds
+     * (it stays above the bottom) used to gain the same few px of padding before every redraw, so it scrolled on
+     * and on past its last row. */
+    int32_t extra = 360 - bottom, pad = lv_obj_get_style_pad_bottom(o, 0);
+    round_pad_t *e = round_pad_find(o);
+    if(!e) return;
+    if(!e->obj || pad != e->applied){ e->obj = o; e->base = pad; }
+    e->applied = e->base + extra;
+    if(pad != e->applied) lv_obj_set_style_pad_bottom(o, e->applied, 0);
     lv_obj_set_height(o, h + extra);
-    lv_obj_set_style_pad_bottom(o, lv_obj_get_style_pad_bottom(o, 0) + extra, 0);
+    ui_headers_body_height(o, h + extra);
 }
 /* after every styling pass (before each redraw): the visible page's lists, also when a screen sized one again */
 static void m3e_pass_end(void){
@@ -429,7 +483,7 @@ static void m3e_style(lv_obj_t *o, kit_role_t r){
         lv_obj_set_style_text_color(o, C(s->on_surface), 0);
         break;
     case KIT_SECTION:
-        lv_obj_set_style_text_font(o, &diskos_m3e_btn_14, 0);
+        lv_obj_set_style_text_font(o, TXT(btn_14), 0);
         lv_obj_set_style_text_color(o, C(s->on_sv), 0);
         break;
     case KIT_BUTTON: case KIT_ICON_BUTTON: {
@@ -541,7 +595,7 @@ static void m3e_style(lv_obj_t *o, kit_role_t r){
         }
         if(!is_glyph_text(t) && (f == theme_font(THEME_FONT_UI_32) || f == theme_font(THEME_FONT_UI_36)
                                  || f == theme_font(THEME_FONT_UI_40)))
-            lv_obj_set_style_text_font(o, &diskos_m3e_title_28, 0);     /* big words and numbers (the volume readout) */
+            lv_obj_set_style_text_font(o, TXT(title_28), 0);     /* big words and numbers (the volume readout) */
         break;
     }
     default: break;
@@ -630,7 +684,7 @@ static void m3e_toast(lv_obj_t *box, lv_obj_t *label){
     lv_obj_set_style_border_width(box, 0, 0);
     lv_obj_set_style_shadow_width(box, 0, 0);
     lv_obj_set_style_text_color(label, C(s->inverse_on_surface), 0);
-    lv_obj_set_style_text_font(label, &diskos_m3e_ui_14, 0);
+    lv_obj_set_style_text_font(label, TXT(ui_14), 0);
     if(anim_on()){ lv_obj_set_style_opa(box, LV_OPA_TRANSP, 0); fade(box, 1, NULL); }
 }
 
@@ -747,7 +801,7 @@ static void m3e_home(const home_parts_t *p){
     lv_obj_set_style_text_font(p->clock, &diskos_m3e_clk_72, 0);
     lv_obj_set_style_text_color(p->clock, C(s->on_surface), 0);
     lv_obj_set_pos(p->clock, 0, 40);
-    lv_obj_set_style_text_font(p->date, &diskos_m3e_ui_16, 0);
+    lv_obj_set_style_text_font(p->date, TXT(ui_16), 0);
     lv_obj_set_style_text_color(p->date, C(s->on_sv), 0);
     lv_obj_set_pos(p->date, 0, 124);
     lv_obj_set_style_text_color(p->weather, C(s->on_sv), 0);
@@ -769,7 +823,7 @@ static void m3e_home(const home_parts_t *p){
             lv_obj_align(c, LV_ALIGN_LEFT_MID, 24, 0);
             ui_glyph_center_ink(c);
         } else {
-            lv_obj_set_style_text_font(c, &diskos_m3e_btn_16, 0);
+            lv_obj_set_style_text_font(c, TXT(btn_16), 0);
             lv_obj_align(c, LV_ALIGN_LEFT_MID, 54, 0);
         }
         kit_keep(c);
@@ -814,10 +868,10 @@ static void m3e_home(const home_parts_t *p){
         kit_keep(p->np_glyph);
     }
     lv_obj_set_pos(p->np_title, 66, 12); lv_obj_set_width(p->np_title, 128);
-    lv_obj_set_style_text_font(p->np_title, &diskos_m3e_ui_16, 0);
+    lv_obj_set_style_text_font(p->np_title, TXT(ui_16), 0);
     lv_obj_set_style_text_color(p->np_title, C(s->on_surface), 0);
     lv_obj_set_pos(p->np_artist, 66, 32); lv_obj_set_width(p->np_artist, 128);
-    lv_obj_set_style_text_font(p->np_artist, &diskos_m3e_ui_14, 0);
+    lv_obj_set_style_text_font(p->np_artist, TXT(ui_14), 0);
     lv_obj_set_style_text_color(p->np_artist, C(s->on_sv), 0);
     kit_keep(p->np_title); kit_keep(p->np_artist);
     lv_obj_set_pos(p->pp, 260 - 8 - 48, 8); lv_obj_set_size(p->pp, 48, 48);
@@ -1052,7 +1106,7 @@ static void display_hooks(void){
 static lv_obj_t *dbg_chip(lv_obj_t *parent, int y){   /* the cost readout: a small inverse chip */
     lv_obj_t *l = lv_label_create(parent);
     lv_label_set_text(l, "");
-    lv_obj_set_style_text_font(l, &diskos_m3e_ui_12, 0);
+    lv_obj_set_style_text_font(l, TXT(ui_12), 0);
     lv_obj_set_style_text_color(l, C(S()->inverse_on_surface), 0);
     lv_obj_set_style_bg_color(l, C(S()->inverse_surface), 0);
     lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
@@ -1298,13 +1352,13 @@ static void m3e_np(const np_parts_t *p){
     g_np_chip_mask = ~0u;
     chips_layout();
     /* text: the title, then the artist; the album line only while beaming (ui.c), in the artist's place */
-    lv_obj_set_style_text_font(p->title, &diskos_m3e_title_22, 0);
+    lv_obj_set_style_text_font(p->title, TXT(title_22), 0);
     lv_obj_set_width(p->title, 256);
     lv_obj_align(p->title, LV_ALIGN_TOP_MID, 0, NP_TITLE_Y);
-    lv_obj_set_style_text_font(p->artist, &diskos_m3e_ui_16, 0);
+    lv_obj_set_style_text_font(p->artist, TXT(ui_16), 0);
     lv_obj_set_width(p->artist, 236);
     lv_obj_align(p->artist, LV_ALIGN_TOP_MID, 0, NP_ARTIST_Y);
-    lv_obj_set_style_text_font(p->album, &diskos_m3e_ui_14, 0);
+    lv_obj_set_style_text_font(p->album, TXT(ui_14), 0);
     lv_obj_set_width(p->album, 236);
     lv_obj_align(p->album, LV_ALIGN_TOP_MID, 0, NP_ARTIST_Y + 1);
     lv_obj_add_flag(p->album, LV_OBJ_FLAG_HIDDEN);
@@ -1345,7 +1399,7 @@ static void m3e_np(const np_parts_t *p){
     /* the times under the transport, tabular, either side of the centre line (the separator is DECORATIVE) */
     lv_obj_t *t[2] = { p->elapsed, p->remain };
     for(int i = 0; i < 2; i++){
-        lv_obj_set_style_text_font(t[i], &diskos_m3e_ui_14, 0);
+        lv_obj_set_style_text_font(t[i], TXT(ui_14), 0);
         lv_obj_set_width(t[i], 80);
         lv_obj_set_style_text_align(t[i], i ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_align(t[i], LV_ALIGN_TOP_MID, i ? 52 : -52, NP_TIMES_Y);
@@ -1509,14 +1563,14 @@ static lv_obj_t *m3e_album_header(lv_obj_t *list, const kit_album_t *a){
     lv_label_set_long_mode(ar, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_width(ar, 146);
     lv_label_set_text(ar, a->artist ? a->artist : "");
-    lv_obj_set_style_text_font(ar, &diskos_m3e_ui_16, 0);
+    lv_obj_set_style_text_font(ar, TXT(ui_16), 0);
     lv_obj_set_style_text_color(ar, C(s->on_surface), 0);
     lv_obj_set_pos(ar, AH_X, 6);
     kit_keep(ar);
     lv_obj_t *n = lv_label_create(r);
     char b[48]; lv_snprintf(b, sizeof b, a->songs == 1 ? tr("1 song") : "%d %s", a->songs, tr("songs"));
     lv_label_set_text(n, b);
-    lv_obj_set_style_text_font(n, &diskos_m3e_ui_14, 0);
+    lv_obj_set_style_text_font(n, TXT(ui_14), 0);
     lv_obj_set_style_text_color(n, C(s->on_sv), 0);
     lv_obj_set_pos(n, AH_X, 29);
     kit_keep(n);
@@ -1572,7 +1626,7 @@ static void m3e_accent_picker(void){
     lv_obj_set_style_pad_all(d.panel, 16, 0);
     lv_obj_set_style_pad_row(d.content, 2, 0);
     lv_obj_t *h = ui_dialog_label(&d, "Colour");
-    lv_obj_set_style_text_font(h, &diskos_m3e_title_22, 0);
+    lv_obj_set_style_text_font(h, TXT(title_22), 0);
     lv_obj_set_style_text_color(h, C(cur->on_surface), 0);
     lv_obj_set_style_pad_bottom(h, 10, 0);
     kit_keep(h);
@@ -1583,10 +1637,11 @@ static void m3e_accent_picker(void){
         lv_obj_set_style_bg_color(row, i == seed_idx() ? TC(SURFACE_SELECTED) : TC(SURFACE_RAISED), 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        linked_row(row);                                                /* one group: 2 px apart, 20 px at its ends */
         ui_on(row, pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i, "m3e.seed", UI_CORE);
         lv_obj_t *name = lv_label_create(row);
         lv_label_set_text(name, i < SEED_COUNT ? SEEDS[i].name : "From the cover");
-        lv_obj_set_style_text_font(name, &diskos_m3e_ui_16, 0);
+        lv_obj_set_style_text_font(name, TXT(ui_16), 0);
         lv_obj_set_style_text_color(name, i == seed_idx() ? C(cur->on_secc) : C(cur->on_surface), 0);
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 50, 0);
         lv_obj_t *sw = lv_obj_create(row);

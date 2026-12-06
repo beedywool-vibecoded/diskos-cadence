@@ -226,12 +226,10 @@ static const lv_font_t *g_tfp[THEME_FONT_COUNT];
 /* One theme text face as a mutable copy whose fallback is the matching international/CJK chain (tf, and ft for the TTC
  * step of a special size, are caller storage). Shared by the active theme's install below and by callers that need
  * another theme's face (the custom saver's explicit font choices) without activating that theme. NULL = no such face. */
-const lv_font_t *theme_font_chain(const theme_def_t *d, int r, lv_font_t *tf, lv_font_t *ft){
-    if(!d || r < 0 || r >= THEME_FONT_COUNT || !d->font[r].face) return NULL;
-    int px = d->font[r].px;
-    *tf = *d->font[r].face;
+const lv_font_t *theme_face_chain(const lv_font_t *face, int px, lv_font_t *tf, lv_font_t *ft){
+    if(!face) return NULL;
+    *tf = *face;
     indic_font_register(tf, px);
-    if(r == THEME_FONT_ICON_20 || r == THEME_FONT_ICON_28) return tf;
     /* Standard text sizes keep the Montserrat/intl head for missing symbols.
      * Special face sizes have no Montserrat peer, so use TTC then compiled CJK. */
     if(px == 10 || px == 12 || px == 14 || px == 16 || px == 18 || px == 20 ||
@@ -243,6 +241,16 @@ const lv_font_t *theme_font_chain(const theme_def_t *d, int r, lv_font_t *tf, lv
         tf->fallback = f ? ft : ui_font_cjk(16);
     }
     return tf;
+}
+const lv_font_t *theme_font_chain(const theme_def_t *d, int r, lv_font_t *tf, lv_font_t *ft){
+    if(!d || r < 0 || r >= THEME_FONT_COUNT || !d->font[r].face) return NULL;
+    int px = d->font[r].px;
+    if(r == THEME_FONT_ICON_20 || r == THEME_FONT_ICON_28){
+        *tf = *d->font[r].face;
+        indic_font_register(tf, px);
+        return tf;
+    }
+    return theme_face_chain(d->font[r].face, px, tf, ft);
 }
 static void theme_fonts_install(void){
     for(int r = 0; r < THEME_FONT_COUNT; r++) g_tfp[r] = theme_font_chain(g_def, r, &g_tf[r], &g_tf_ft[r]);

@@ -771,6 +771,12 @@ static header_body_t *header_body(lv_obj_t *o, int create){
     if(b) lv_obj_add_event_cb(o, header_body_deleted, LV_EVENT_DELETE, b);
     return b;
 }
+/* a kit changed the height of a body ui_headers_fit had shrunk under the header: that height is the shrunk one now, so
+ * the next fit keeps it instead of undoing it (the two used to resize the list against each other on every pass) */
+void ui_headers_body_height(lv_obj_t *o, int h){
+    header_body_t *b = header_body(o, 0);
+    if(b) b->height = h;
+}
 /* Wrap at words (or Terminal path separators), then clamp to two lines.
  * Only a token wider than the entire line may be split at a UTF-8 boundary. */
 static int header_boundary(const char *s, size_t i, int path){
